@@ -94,7 +94,7 @@ class Digitizer2Gen {
     std::string outFileNameBase;
     char outFileName[100];
     FILE * outFile;
-    unsigned int outFileSize;
+    uint64_t outFileSize;     /// size of the open file; 64-bit so MaxOutFileSize can be raised past 4 GB
     uint64_t FinishedOutFilesSize;
     /// True once SaveDataToFile() hit a write error (or the post-rollover fopen failed): the file
     /// is closed and every hit after is dropped by SaveDataToFile()'s null-file guard. The printf()

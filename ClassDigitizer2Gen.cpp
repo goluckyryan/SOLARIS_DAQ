@@ -1223,7 +1223,7 @@ void Digitizer2Gen::OpenOutFile(std::string fileName, const char * mode){
     return;
   }
   fseek(outFile, 0L, SEEK_END);
-  outFileSize = ftell(outFile);  // unsigned int =  Max ~4GB
+  outFileSize = ftell(outFile);
 
 }
 
@@ -1249,7 +1249,7 @@ void Digitizer2Gen::SaveDataToFile(){
     return;
   }
 
-  if( (unsigned long) outFileSize > MaxOutFileSize ){
+  if( outFileSize > MaxOutFileSize ){
     FinishedOutFilesSize += ftell(outFile);
     CloseOutFile();
     outFileIndex ++;
@@ -1345,7 +1345,7 @@ void Digitizer2Gen::SaveDataToFile(){
     return;
   }
 
-  outFileSize = ftell(outFile);  // unsigned int =  Max ~4GB
+  outFileSize = ftell(outFile);
 
 }
 
