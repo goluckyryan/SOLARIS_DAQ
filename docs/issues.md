@@ -32,7 +32,7 @@ Found by reading the code; none of these has been reproduced yet.
 
 - **Git can run in the wrong repository.** With `analysisPath` empty, every git call runs in the
   folder the DAQ was started from — usually the DAQ's own source repository — and Create would
-  branch, `git add -A`, commit and push there. `CloseDigitizers` (`mainwindow.cpp:1139`) turns the
+  branch, `git add -A`, commit and push there. `CloseDigitizers` (`mainwindow.cpp:1153`) turns the
   button on without checking `analysisPath`. A plain folder inside another repository has the same
   problem: git uses the outer one.
 - **Git results are not checked.** Create switches `expName`, the folders and `expName.sh` before
