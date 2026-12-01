@@ -7,7 +7,9 @@
 //
 // This tool NEVER calls ProgramBoard() / ProgramChannels(). It saves the
 // handful of registers it needs, writes only those, and restores them.
-// Channels 4..63 are never read and never written.
+// Channels 0..3 are pulsed. Of every other channel only ChEnable is touched:
+// saved, set False for the run (so a channel the board has enabled cannot add
+// stray hits), and restored.
 //
 // Usage: ./testRawDecoder [url]
 //   default url: dig2://192.168.0.100/
@@ -684,7 +686,7 @@ static bool Check4(const std::vector<std::vector<uint8_t>>& blobs,
   }
 
   //--- waveform content -------------------------------------------------------
-  size_t nWave = 0, nLenBad = 0;
+  size_t nWave = 0, nLenBad = 0, nWaveOther = 0;
   size_t nStepFound = 0, nStepMissing = 0;
   Stat edgePos, amplitude;
   const RawDecoder::DecodedHit  * sample  = nullptr;
@@ -694,7 +696,7 @@ static bool Check4(const std::vector<std::vector<uint8_t>>& blobs,
     if( h.wave < 0 ) continue;
     const RawDecoder::DecodedWave & w = waves[h.wave];
     nWave++;
-    if( !sample ){ sample = &h; sampleW = &w; }
+    if( !sample && h.channel == wfChannel ){ sample = &h; sampleW = &w; }
 
     if( w.traceLenght != w.analog_probes_0.size() ||
         w.traceLenght != w.digital_probes_3.size() ){
@@ -716,6 +718,9 @@ static bool Check4(const std::vector<std::vector<uint8_t>>& blobs,
 
     // The source is a square wave, so AP0 must show one step: flat, edge, flat.
     // This is what proves the probe unpacking is right rather than merely not crashing.
+    // Only the waveform channel: another channel's record has its own length, and mixing them
+    // makes the edge position meaningless.
+    if( h.channel != wfChannel ){ nWaveOther++; continue; }
     if( w.traceLenght >= 8 ){
       int32_t lo = w.analog_probes_0[0], hi = w.analog_probes_0[0];
       for( auto v : w.analog_probes_0 ){ lo = std::min(lo,v); hi = std::max(hi,v); }
@@ -734,7 +739,8 @@ static bool Check4(const std::vector<std::vector<uint8_t>>& blobs,
     }
   }
 
-  printf("  hits with a waveform: %zu\n", nWave);
+  printf("  hits with a waveform: %zu (%zu on ch%02d, %zu on other channels)\n",
+         nWave, nWave - nWaveOther, wfChannel, nWaveOther);
   if( nWave == 0 ){
     printf("        -> [FAIL] no waveforms decoded -- WaveSaving/WaveDataSource not in effect?\n");
     return false;
@@ -747,8 +753,8 @@ static bool Check4(const std::vector<std::vector<uint8_t>>& blobs,
       ok = false;
     }
   }
-  printf("  square-wave step: found on %zu, absent on %zu; amplitude %.0f +- %.0f ADC; edge at sample %.1f +- %.1f\n",
-         nStepFound, nStepMissing, amplitude.Mean(), amplitude.Sigma(), edgePos.Mean(), edgePos.Sigma());
+  printf("  ch%02d square-wave step: found on %zu, absent on %zu; amplitude %.0f +- %.0f ADC; edge at sample %.1f +- %.1f\n",
+         wfChannel, nStepFound, nStepMissing, amplitude.Mean(), amplitude.Sigma(), edgePos.Mean(), edgePos.Sigma());
   if( nStepFound == 0 ){
     printf("        -> [FAIL] no step in any analog probe: the probe unpacking is not producing the square wave\n");
     ok = false;
@@ -908,7 +914,7 @@ int main(int argc, char* argv[]){
          digi.GetModelName().c_str(), digi.GetSerialNumber(),
          dppType.c_str(), nCh, gTick2ns);
 
-  const int  kChLo = 0, kChHi = 3;          // only these channels are touched
+  const int  kChLo = 0, kChHi = 3;          // the pulsed channels; every other channel is only switched off
   const int  kWfCh = 0;                     // only this one records a waveform
   const long kPulsePeriodNs = 1000000;      // 1 kHz
   const long kRecordLenNs   = 256;
@@ -934,6 +940,16 @@ int main(int argc, char* argv[]){
   for( int ch = kChLo; ch <= kChHi; ch++ )
     for( auto r : chRegs ) saveOk &= guard.Save(ChPath(ch, r));
   for( auto r : wfChRegs ) saveOk &= guard.Save(ChPath(kWfCh, r));
+  /// Every other channel is switched off for the run: one the board has enabled fires on its own
+  /// (the test station's ch52) and Check 2 would count its hits as timestamp errors. One path per
+  /// channel: the /ch/0..N/ range form cannot be read back, so it cannot be saved or restored.
+  for( int ch = 0; ch < nCh; ch++ )
+    if( ch < kChLo || ch > kChHi ) saveOk &= guard.Save(ChPath(ch, "ChEnable"));
+  /// The other pulsed channels must not record a trace: the board may have WaveSaving = Always
+  /// with its own record length (the test station does), and Check 4's trace statistics are for
+  /// kWfCh's record.
+  for( int ch = kChLo; ch <= kChHi; ch++ )
+    if( ch != kWfCh ) saveOk &= guard.Save(ChPath(ch, "WaveSaving"));
 
   if( !saveOk ){
     printf("\n*** Could not read the original state. NOTHING HAS BEEN WRITTEN.\n");
@@ -973,6 +989,10 @@ int main(int argc, char* argv[]){
     // Without this the channel triggers on schedule but records noise.
     applyOk &= guard.Apply(ChPath(ch, "WaveDataSource"),     "SquareWave");
   }
+  for( int ch = 0; ch < nCh; ch++ )
+    if( ch < kChLo || ch > kChHi ) applyOk &= guard.Apply(ChPath(ch, "ChEnable"), "False");
+  for( int ch = kChLo; ch <= kChHi; ch++ )
+    if( ch != kWfCh ) applyOk &= guard.Apply(ChPath(ch, "WaveSaving"), "OnRequest");
   applyOk &= guard.Apply(ChPath(kWfCh, "WaveSaving"),      "Always");
   applyOk &= guard.Apply(ChPath(kWfCh, "ChRecordLengthT"), std::to_string(kRecordLenNs));
   applyOk &= guard.Apply(ChPath(kWfCh, "ChPreTriggerT"),   std::to_string(kPreTrigNs));
