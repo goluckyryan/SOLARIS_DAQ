@@ -72,6 +72,12 @@ class InfluxDB{
     /// 1, addDataPoint first, you can add as many as you like
     /// 2, writeData.
     void AddDataPoint(std::string fullString);
+    /// A text value for a field in a line, quotes included: "text" with '"' and '\' escaped and
+    /// line breaks turned into spaces (a line break would end the line, and the server then
+    /// refuses the whole batch). Use it for any typed text going into AddDataPoint(); the class
+    /// cannot do it there, because in a finished line the user's quotes and commas look the same
+    /// as the line's own. Commas and '=' are fine inside the quotes.
+    static std::string QuoteField(const std::string & text);
     unsigned int GetDataLength() const {return dataPoints.length();}
     void ClearDataPointsBuffer();
     void PrintDataPoints();

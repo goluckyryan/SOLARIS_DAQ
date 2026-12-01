@@ -39,6 +39,20 @@ static bool CheckExpName(const QString & name, QString & why){
   return true;
 }
 
+/// The InfluxDB line for a run start/stop or experiment change:
+///   RunID,start=<0|1> value=<runID>,expName="<expName>",comment="<comment>"
+/// The texts are made safe by InfluxDB::QuoteField(). Spaces (and the spaces QuoteField makes of
+/// line breaks) become '_', so comments read in Grafana as they always have.
+static std::string RunIDLine(bool start, int runID, const QString & expName, const QString & comment){
+  auto Quoted = [](const QString & text){
+    std::string s = InfluxDB::QuoteField(text.toStdString());
+    std::replace(s.begin(), s.end(), ' ', '_');
+    return s;
+  };
+  return std::string("RunID,start=") + (start ? "1" : "0") + " value=" + std::to_string(runID)
+         + ",expName=" + Quoted(expName) + ",comment=" + Quoted(comment);
+}
+
 //------ static memeber
 Digitizer2Gen ** MainWindow::digi = nullptr;
 
@@ -597,7 +611,7 @@ int MainWindow::StartACQ(){
     influx->ClearDataPointsBuffer();
     if( chkSaveRun->isChecked() ){
       /// on a copy, QString::replace() edits in place and startComment is reused by the stop-run elog
-      influx->AddDataPoint("RunID,start=1 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + QString(startComment).replace(' ', '_').toStdString() + "\"");
+      influx->AddDataPoint(RunIDLine(true, runID, expName, startComment));
     }
     influx->AddDataPoint("StartStop value=1");
     influx->WriteData(DatabaseName.toStdString());
@@ -667,7 +681,7 @@ void MainWindow::StopACQ(){
     influx->ClearDataPointsBuffer();
     if( chkSaveRun->isChecked() ){
       /// on a copy: QString::replace() edits in place, and stopComment is still needed by the elog below
-      influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString()+ "\",comment=\"" + QString(stopComment).replace(' ', '_').toStdString() + "\"");
+      influx->AddDataPoint(RunIDLine(false, runID, expName, stopComment));
     }
     influx->AddDataPoint("StartStop value=0");
     influx->WriteData(DatabaseName.toStdString());
@@ -2607,7 +2621,7 @@ void MainWindow::CreateNewExperiment(const QString newExpName){
   if( influx ){
     influx->ClearDataPointsBuffer();
     startComment = "New experiment [" + expName + "] was created.";
-    influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + startComment.replace(' ', '_').toStdString() + "\"");
+    influx->AddDataPoint(RunIDLine(false, runID, expName, startComment));
     influx->WriteData(DatabaseName.toStdString());
   }
 
@@ -2641,7 +2655,7 @@ void MainWindow::ChangeExperiment(const QString newExpName){
   if( influx ){
     influx->ClearDataPointsBuffer();
     startComment = "Switched to experiment [" + expName + "].";
-    influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + startComment.replace(' ', '_').toStdString() + "\"");
+    influx->AddDataPoint(RunIDLine(false, runID, expName, startComment));
     influx->WriteData(DatabaseName.toStdString());
   }
 
@@ -3260,7 +3274,7 @@ void MainWindow::AppendComment(){
 
   if( influx ){
     influx->ClearDataPointsBuffer();
-    influx->AddDataPoint("RunID,start=1 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString()+ + "\",comment=\"" + appendComment.replace(' ', '_').toStdString() + "\"");
+    influx->AddDataPoint(RunIDLine(true, runID, expName, appendComment));
     influx->WriteData(DatabaseName.toStdString());
   }
 

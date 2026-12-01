@@ -342,6 +342,16 @@ void InfluxDB::AddDataPoint(std::string fullString){
   dataPoints += fullString + "\n";
 }
 
+std::string InfluxDB::QuoteField(const std::string & text){
+  std::string out = "\"";
+  for( char c : text ){
+    if( c == '"' || c == '\\' ){ out += '\\'; out += c; }
+    else if( c == '\n' || c == '\r' ) out += ' ';
+    else out += c;
+  }
+  return out + "\"";
+}
+
 void InfluxDB::ClearDataPointsBuffer(){
   // printf(" InfluxDB::%s \n", __func__);
   dataPoints = "";
