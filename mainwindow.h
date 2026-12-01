@@ -71,7 +71,10 @@ private slots:
   void UpdateDataPaths();
   void DecodeIPList();
   void SetupInflux();
+  void LogInfluxVersion();
+  QString InfluxVersionText(const InfluxDB * db) const;
   void SetupElog();
+  void LogElogVersion();
   /// the elog logbook name. Derived, never cached: expName changes in LoadExpNameSh(),
   /// CreateNewExperiment() and ChangeExperiment() without passing by the Program Settings.
   QString GetElogName() const { return (ElogNameSameAsExp || ElogName.isEmpty()) ? expName : ElogName; }

@@ -13,6 +13,7 @@ class InfluxDB{
     CURL * curl;
     CURLcode respond;
     long respondCode;
+    std::string respondStr;   /// body of the server's reply to the last request (an error message for a refused write)
 
     std::string databaseIP;
     std::string dataPoints;
@@ -22,14 +23,19 @@ class InfluxDB{
 
     std::vector<std::string> databaseList;
 
-    unsigned short influxVersion;
-    std::string influxVersionStr;
+    int influxVersion;           /// major version (1, 2, 3); -1 = not known yet
+    std::string influxVersionStr; /// as the server reports it, e.g. "v2.8.0" or "3.6.0"
 
     bool connectionOK;
     
     static size_t WriteCallBack(char *contents, size_t size, size_t nmemb, void *userp);
-  
+
     void Execute();
+    /// POSTs a JSON body to one of the server's own APIs (v2 /api/v2/..., v3 /api/v3/...), with
+    /// "Content-Type: application/json" and the token. The body is copied into the request.
+    void PostJson(const std::string & path, const std::string & body);
+    /// true when the last request got a 2xx answer; otherwise false, with the reason in `error`
+    bool LastRequestOK(std::string & error) const;
   
   public:
   
@@ -42,11 +48,14 @@ class InfluxDB{
     bool TestingConnection(bool debug = false);
     bool IsConnectionOK() const {return connectionOK;}
 
-    unsigned short GetVersionNo() const {return influxVersion;}
+    int GetVersionNo() const {return influxVersion;}             /// -1 when the server did not say
     std::string GetVersionString() const {return influxVersionStr;}
+    long GetRespondCode() const {return respondCode;}             /// HTTP status of the last request, 0 = no answer
 
-    /// Query, query will be in CSV format
+    /// Asks /ping for the server version (sets GetVersionNo / GetVersionString). Sends the token
+    /// when one is set: InfluxDB 3 refuses /ping without it (HTTP 401, no version).
     std::string CheckInfluxVersion(bool debug = false);
+    /// Query, query will be in CSV format
     std::string CheckDatabases(); /// this save the list of database into databaseList
     void PrintDataBaseList();
     std::string Query(std::string databaseName, std::string query);
@@ -54,7 +63,10 @@ class InfluxDB{
     /// the CheckDatabases() function must be called before  
     std::vector<std::string> GetDatabaseList() {return databaseList;}
 
-    void CreateDatabase(std::string databaseName);
+    /// Creates the database the way the server version needs (1.x: InfluxQL CREATE DATABASE;
+    /// 2.x: a bucket in the token's organization; 3.x: the v3 configure API). Needs a token with
+    /// the right to create. Returns false with the reason in `error`.
+    bool CreateDatabase(std::string databaseName, std::string & error);
     
     /// for single or batch write, 
     /// 1, addDataPoint first, you can add as many as you like
@@ -64,7 +76,10 @@ class InfluxDB{
     void ClearDataPointsBuffer();
     void PrintDataPoints();
     void WriteData(std::string databaseName);
-    bool IsWriteOK() const {return (respond == CURLE_OK) ? true: false;}
+    /// The request went through AND the server accepted it (2xx). CURLE_OK alone only means an
+    /// HTTP exchange happened: a write refused with 400 (bad line), 401 (token) or 404 (no such
+    /// database) is CURLE_OK too.
+    bool IsWriteOK() const {return respond == CURLE_OK && respondCode >= 200 && respondCode < 300;}
 
 };
 

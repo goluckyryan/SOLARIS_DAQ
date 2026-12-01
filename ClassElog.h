@@ -41,6 +41,13 @@ public:
 
   QString GetLogbook() const {return logbook;}
 
+  /// The elogd version, from the "Server: ELOG HTTP 3.1.5" header of its front page (no login).
+  /// Empty when there is no answer or no such header; httpCode gets the HTTP status (0 = no answer).
+  QString ServerVersion(long * httpCode = nullptr) const;
+  /// The version of the local "elog" client, from the first line of its usage text. Empty if it
+  /// cannot be run.
+  static QString ClientVersion();
+
 signals:
 
   void logMsg(QString msg);

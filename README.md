@@ -2,6 +2,46 @@
 
 Data acquisition system for the SOLARIS (SOLenoid And Resonance Ionization Spectroscopy) detector at FRIB, using CAEN x2730 series digitizers (VX2740, VX2745, VX2730) with DPP-PHA and DPP-PSD firmware.
 
+## Contents
+
+- [Architecture](#architecture)
+  - [Core Classes](#core-classes)
+  - [UI Classes (Qt6)](#ui-classes-qt6)
+  - [Auxiliary Tools (Aux/)](#auxiliary-tools-aux)
+  - [Other](#other)
+  - [Dummy digitizers](#dummy-digitizers)
+- [Data Formats](#data-formats)
+  - [Raw Mode](#raw-mode)
+- [Online Event Building](#online-event-building)
+  - [Data flow](#data-flow)
+  - [The build horizon](#the-build-horizon)
+  - [Algorithm](#algorithm)
+  - [Reading one hit: `PullNext()`](#reading-one-hit-pullnext)
+  - [Parameters](#parameters)
+  - [Counters](#counters)
+  - [Assumptions and limits](#assumptions-and-limits)
+  - [Testing](#testing)
+- [Online Analyzer](#online-analyzer)
+  - [Control model](#control-model)
+  - [Threads](#threads)
+  - [Never fill a histogram from a worker thread](#never-fill-a-histogram-from-a-worker-thread)
+  - [Writing an analysis](#writing-an-analysis)
+  - [Reading the status line](#reading-the-status-line)
+- [Build](#build)
+  - [Prerequisites](#prerequisites)
+  - [Compile the DAQ](#compile-the-daq)
+  - [Ubuntu 24.04 and 26.04](#ubuntu-2404-and-2604)
+  - [Compile auxiliary tools](#compile-auxiliary-tools)
+  - [Using CAENDig2.h](#using-caendig2h)
+- [Supported Firmware](#supported-firmware)
+- [Additional Features](#additional-features)
+  - [Analysis Working Directory](#analysis-working-directory)
+  - [End Run Script](#end-run-script)
+  - [Elog Template](#elog-template)
+- [Known Issues](#known-issues)
+- [Design documents](#design-documents)
+- [Wiki](#wiki)
+
 ## Architecture
 
 The core digitizer control classes are independent from the Qt UI classes.

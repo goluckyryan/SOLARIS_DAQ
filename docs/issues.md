@@ -25,6 +25,35 @@ Adding phantom vertices outside the range would instead need an index offset in 
 
 ---
 
+## New/Change/Reload Exp
+
+The flow is described in [experiment-workflow.md](experiment-workflow.md#the-newchangereload-exp-dialog).
+Found by reading the code; none of these has been reproduced yet.
+
+- **Git can run in the wrong repository.** With `analysisPath` empty, every git call runs in the
+  folder the DAQ was started from — usually the DAQ's own source repository — and Create would
+  branch, `git add -A`, commit and push there. `CloseDigitizers` (`mainwindow.cpp:1139`) turns the
+  button on without checking `analysisPath`. A plain folder inside another repository has the same
+  problem: git uses the outer one.
+- **Git results are not checked.** Create switches `expName`, the folders and `expName.sh` before
+  `git checkout -b`; Change logs "Switched" without knowing whether `git checkout` worked. When git
+  refuses (the branch already exists, a lock file left behind), the result is an experiment with
+  folders and no branch, and the "initial commit" lands on the previous branch.
+- **Change does not check the branch name.** Change keeps only the part after the last `/` of the
+  chosen entry, so a branch named `a/b` is switched to as `b`. Names typed in the DAQ pass
+  `CheckExpName()`, but a branch made elsewhere does not.
+- **A remote-only experiment typed by name** (`X`, listed as `remotes/origin/X`) is not matched, so
+  Create makes a new branch `X` from the current branch; the push is then refused, silently.
+- **The branch list hides by substring:** on branch `exp`, `exp2` and `old_exp` are not offered. A
+  branch that exists locally and on the remote is listed twice.
+- **More than one git remote:** the names are joined into one (`originupstream`), the push fails,
+  and the log says "Pushed".
+- **A repository with no commits yet** looks like "no repository", so Create runs `git init -b`
+  again; git ignores `-b` there and the first commit goes to the repository's original branch.
+- **Disk space** in the dialog is the root file system's, not the data disk's.
+
+---
+
 ## Not yet checked on hardware
 
 These behaviours build and the GUI launches, but nobody has confirmed them on a board.

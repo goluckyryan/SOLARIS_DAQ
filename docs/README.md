@@ -9,7 +9,7 @@
 | [scalar.md](scalar.md) | The scalar panel: how the update works, how the Accepted rate is calculated, its cost and its rate ceiling |
 | [settings-system.md](settings-system.md) | How a digitizer parameter is described, addressed, edited, cached and saved |
 | [sol-file-format.md](sol-file-format.md) | The `.sol` file format written for every normal run |
-| [experiment-workflow.md](experiment-workflow.md) | Experiment setup: the settings file, git, and the analysis folder |
+| [experiment-workflow.md](experiment-workflow.md) | Experiment setup: the settings file, the experiment name and the New/Change/Reload Exp dialog, `expName.sh`, and the analysis folder |
 | [online-analysis-design.md](online-analysis-design.md) | Why the online event builder and analyzer are designed the way they are |
 | [issues.md](issues.md) | Open issues and behaviour not yet checked on hardware |
 | [plan-dummy-generator.md](plan-dummy-generator.md) | Plan (not implemented): dummy digitizers as signal generators |

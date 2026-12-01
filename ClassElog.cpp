@@ -1,6 +1,8 @@
 #include "ClassElog.h"
 
 #include <QProcess>
+#include <QRegularExpression>
+#include <curl/curl.h>
 
 Elog::Elog(QObject * parent) : QObject(parent){
   elogIP  = "";
@@ -143,4 +145,60 @@ bool Elog::Append(QString appendHtmlText, QString attachmentPath){
   elogID = ExtractID(Execute(arg));
 
   return elogID > 0;
+}
+
+QString Elog::ServerVersion(long * httpCode) const{
+  if( httpCode ) *httpCode = 0;
+  if( elogIP.isEmpty() ) return QString();
+
+  CURL * curl = curl_easy_init();
+  if( !curl ) return QString();
+
+  const QString url = QString(useSSL ? "https://" : "http://") + elogIP + ":" + port + "/";
+  std::string header;
+
+  curl_easy_setopt(curl, CURLOPT_URL, url.toStdString().c_str());
+  curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, +[](char * buf, size_t size, size_t n, void * user) -> size_t {
+    static_cast<std::string*>(user)->append(buf, size * n);
+    return size * n;
+  });
+  curl_easy_setopt(curl, CURLOPT_HEADERDATA, &header);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, +[](char *, size_t size, size_t n, void *) -> size_t { return size * n; }); // page body not needed
+  /// GUI thread, at Open Digitizers: bounded like the InfluxDB calls
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 1000L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,        3000L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  /// Only a version header is read and nothing is sent, so a self-signed logbook certificate is
+  /// accepted here rather than reported as "not reachable".
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+  curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+
+  CURLcode ret = curl_easy_perform(curl);
+  long code = 0;
+  if( ret == CURLE_OK ) curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+  curl_easy_cleanup(curl);
+  if( httpCode ) *httpCode = code;
+  if( ret != CURLE_OK ) return QString();
+
+  /// "Server: ELOG HTTP 3.1.5-" -- the part after the dash is the git revision, empty in a release build
+  static const QRegularExpression re(R"(^server:[ \t]*ELOG HTTP[ \t]*([^\r\n]*))",
+                                     QRegularExpression::CaseInsensitiveOption | QRegularExpression::MultilineOption);
+  QRegularExpressionMatch m = re.match(QString::fromStdString(header));
+  if( !m.hasMatch() ) return QString();
+  QString version = m.captured(1).trimmed();
+  if( version.endsWith('-') ) version.chop(1);
+  return version;
+}
+
+QString Elog::ClientVersion(){
+  /// "elog -h" with no host prints the usage text, whose first line is "elogd 3.1.5 built ..."
+  QProcess p;
+  p.setProcessChannelMode(QProcess::MergedChannels);
+  p.start("elog", QStringList() << "-h");
+  if( !p.waitForStarted(2000) ) return QString();
+  if( !p.waitForFinished(2000) ){ p.kill(); p.waitForFinished(500); return QString(); }
+
+  static const QRegularExpression re(R"(elogd?\s+(\d+\.\d+[^\s]*))");
+  QRegularExpressionMatch m = re.match(QString::fromLocal8Bit(p.readAll()));
+  return m.hasMatch() ? m.captured(1) : QString();
 }
