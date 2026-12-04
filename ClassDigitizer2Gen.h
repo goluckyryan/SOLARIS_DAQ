@@ -5,8 +5,10 @@
 #include <CAEN_FELib.h>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "Hit.h"
 #include "LeanHit.h"
@@ -36,8 +38,57 @@ struct TraceSnapshot {
 
 #include "DigiParameters.h"
 
+/// One setting change, for the change log (see Digitizer2Gen::changeLogger).
+struct SettingChange {
+  std::string para;      /// parameter name, e.g. "ChThreshold"
+  std::string where;     /// "CH:5", "CH:All", "VGA:0", ... ; empty for a board setting
+  std::string oldValue;  /// from memory before the write; "(mixed)" if the channels differed
+  std::string newValue;  /// what the board has now; the requested value if the write failed
+  bool ok = true;
+  std::string why;       /// why it failed
+};
+
 //^=================== Digitizer Class
 class Digitizer2Gen {
+  public:
+    /// Told about every setting change, so the GUI can log it. Static: set once, covers every board.
+    /// Unset (the command-line tools), nothing is collected. It may be called from any thread.
+    ///   title empty : one write through WriteValue(Reg), one entry (only if the value changed or
+    ///                 the write failed).
+    ///   title given : the end of a ChangeGroup -- every setting that differs from the start of
+    ///                 the group, plus the writes that failed in it.
+    using ChangeLogger = std::function<void(unsigned int serialNumber, const std::string & title,
+                                            const std::vector<SettingChange> & changes)>;
+    static ChangeLogger changeLogger;
+
+    /// For a block of writes (load a file, copy, program defaults, scope start, ...): the single
+    /// writes are not reported one by one; at the end the whole memory is compared with its start
+    /// and the differences are reported together. Catches the raw-string writes too, as long as
+    /// memory is re-read (ReadAllSettings) before the group ends. Nested groups join the outer one.
+    class ChangeGroup {
+      public:
+        ChangeGroup(Digitizer2Gen * digi, const std::string & title) : d(digi) { if( d ) d->BeginChangeGroup(title); }
+        ~ChangeGroup() { if( d ) d->EndChangeGroup(); }
+        ChangeGroup(const ChangeGroup &) = delete;
+        ChangeGroup & operator=(const ChangeGroup &) = delete;
+      private:
+        Digitizer2Gen * d;
+    };
+    void BeginChangeGroup(const std::string & title);
+    void EndChangeGroup();
+
+  private:
+    struct SnapEntry { const Reg * reg; int index; std::string value; };
+    std::vector<SnapEntry> SnapshotSettings();
+    std::string MemoryValueText(const Reg & para, int ch_index);  /// "(mixed)" for a -1 that differs
+    std::string WhereText(const Reg & para, int ch_index) const;
+    bool WriteValueImpl(const Reg &para, std::string value, int ch_index);
+
+    int groupDepth = 0;
+    std::string groupTitle;
+    std::vector<SnapEntry> groupBefore;
+    std::vector<SettingChange> groupFailures;
+
   private:
     uint64_t handle;    
     uint64_t ep_handle; ///end point handle

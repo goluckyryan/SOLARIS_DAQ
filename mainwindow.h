@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <QTabWidget>
 #include <QPlainTextEdit>
+#include <QFile>
 #include <qdebug.h>
 #include <QDateTime>
 #include <QScrollBar>
@@ -125,6 +126,17 @@ private:
   void LogMsg(QString msg);
   void LogMsgNow(QString msg);
   bool logMsgHTMLMode = true;
+
+  /// Every LogMsg line is also appended to expDataPath/Logs/Log_<time>.dat and flushed at once,
+  /// so a crash loses nothing. OpenLogFile() follows expDataPath: a new experiment gets its own file.
+  QFile * logFile = nullptr;
+  void OpenLogFile();
+  void CloseLogFile();
+  void LogToFileOnly(const QString & plainText);
+
+  /// Receives Digitizer2Gen::changeLogger: logs every setting change as "old -> new". A group with
+  /// many changes shows a summary line; the full list then goes to the log file only.
+  void LogSettingChanges(unsigned int serialNumber, const QString & title, const std::vector<SettingChange> & changes);
     
   //@----- buttons
   QPushButton * bnProgramSettings;

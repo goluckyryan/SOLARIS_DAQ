@@ -99,6 +99,7 @@ Scope::Scope(Digitizer2Gen **digi, unsigned int nDigi, ReadDataThread ** readDat
     int ch = cbScopeCh->currentIndex();
     ReadScopeSettings();
     int prevCh = oldCh;
+    Digitizer2Gen::ChangeGroup group(digi[iDigi], "Scope : change to ch-" + std::to_string(ch));
     RestoreSettings(false);
     if( digi[iDigi]->IsAcqOn()){
       digi[iDigi]->WriteValue(PHA::CH::ChannelEnable, "False", prevCh);
@@ -116,6 +117,7 @@ Scope::Scope(Digitizer2Gen **digi, unsigned int nDigi, ReadDataThread ** readDat
     int iDigi = cbScopeDigi->currentIndex();
     if( iDigi < 0 || !digi || !digi[iDigi] ) return;
     //digi[iDigi]->Reset();
+    Digitizer2Gen::ChangeGroup group(digi[iDigi], "Scope : re-program channels to default");   // memory is re-read below
     digi[iDigi]->ProgramChannels();
 
     /// ProgramChannels() writes through the raw-string WriteValue(const char *, ...) overload,
@@ -406,6 +408,7 @@ void Scope::ChangeDigitizer(){
   ReadScopeSettings();
 
   if( digi[index]->IsAcqOn() ){
+    Digitizer2Gen::ChangeGroup group(digi[index], "Scope : change to this board");
     digi[index]->WriteValue(PHA::CH::ChannelEnable, "False", -1);
     digi[index]->WriteValue(PHA::CH::ChannelEnable, "True", cbScopeCh->currentIndex());
   }
@@ -679,34 +682,38 @@ void Scope::StartScope(){
     //*---- set digitizer to take full trace; since in scope mode, no data saving, speed would be fast (How fast?)
     //* when the input rate is faster than trigger rate, Digitizer will stop data taking.
 
-    /// the settings are the same for PHA and PSD
-    for( int ch2 = 0 ; ch2 < digi[iDigi]->GetNChannels(); ch2 ++){
-      channelEnable[iDigi][ch2] = digi[iDigi]->ReadValue(PHA::CH::ChannelEnable, ch2);
+    { /// the scope's temporary settings, logged together (before the start); StopScope puts them back
+      Digitizer2Gen::ChangeGroup group(digi[iDigi], "Scope start (temporary settings, restored at stop)");
+
+      /// the settings are the same for PHA and PSD
+      for( int ch2 = 0 ; ch2 < digi[iDigi]->GetNChannels(); ch2 ++){
+        channelEnable[iDigi][ch2] = digi[iDigi]->ReadValue(PHA::CH::ChannelEnable, ch2);
+      }
+      digi[iDigi]->WriteValue(PHA::CH::ChannelEnable, "False", -1);
+
+      if( iDigi == cbScopeDigi->currentIndex() ){
+        clockSource = digi[iDigi]->ReadValue(PHA::DIG::ClockSource);
+        startSource = digi[iDigi]->ReadValue(PHA::DIG::StartSource);
+        syncOutMode = digi[iDigi]->ReadValue(PHA::DIG::SyncOutMode);
+        waveSaving =  digi[iDigi]->ReadValue(PHA::CH::WaveSaving, ch);
+        waveTriggerSource = digi[iDigi]->ReadValue(PHA::CH::WaveTriggerSource, ch);
+        oldDigi = iDigi;
+        oldCh = ch;
+
+        digi[iDigi]->WriteValue(PHA::CH::ChannelEnable, "True", ch);
+        digi[iDigi]->WriteValue(PHA::CH::WaveSaving, "Always", ch);
+        digi[iDigi]->WriteValue(PHA::CH::WaveTriggerSource, "ChSelfTrigger", ch);
+
+        digi[iDigi]->WriteValue(PHA::DIG::ClockSource, "Internal");
+        digi[iDigi]->WriteValue(PHA::DIG::StartSource, "SWcmd");
+        digi[iDigi]->WriteValue(PHA::DIG::SyncOutMode, "Disabled");
+
+      }
+
+      /// the statistics count during scope runs too (the scalar runs alongside); see EnsureStatEvents
+      const QString statMsg = StatEventsMessage(digi[iDigi]->EnsureStatEvents());
+      if( !statMsg.isEmpty() ) SendLogMsg("Digi-" + QString::number(digi[iDigi]->GetSerialNumber()) + " : " + statMsg);
     }
-    digi[iDigi]->WriteValue(PHA::CH::ChannelEnable, "False", -1);
-
-    if( iDigi == cbScopeDigi->currentIndex() ){
-      clockSource = digi[iDigi]->ReadValue(PHA::DIG::ClockSource);
-      startSource = digi[iDigi]->ReadValue(PHA::DIG::StartSource);
-      syncOutMode = digi[iDigi]->ReadValue(PHA::DIG::SyncOutMode);
-      waveSaving =  digi[iDigi]->ReadValue(PHA::CH::WaveSaving, ch);
-      waveTriggerSource = digi[iDigi]->ReadValue(PHA::CH::WaveTriggerSource, ch);
-      oldDigi = iDigi;
-      oldCh = ch;
-
-      digi[iDigi]->WriteValue(PHA::CH::ChannelEnable, "True", ch);
-      digi[iDigi]->WriteValue(PHA::CH::WaveSaving, "Always", ch);
-      digi[iDigi]->WriteValue(PHA::CH::WaveTriggerSource, "ChSelfTrigger", ch);
-
-      digi[iDigi]->WriteValue(PHA::DIG::ClockSource, "Internal");
-      digi[iDigi]->WriteValue(PHA::DIG::StartSource, "SWcmd");
-      digi[iDigi]->WriteValue(PHA::DIG::SyncOutMode, "Disabled");
-
-    }
-
-    /// the statistics count during scope runs too (the scalar runs alongside); see EnsureStatEvents
-    const QString statMsg = StatEventsMessage(digi[iDigi]->EnsureStatEvents());
-    if( !statMsg.isEmpty() ) SendLogMsg("Digi-" + QString::number(digi[iDigi]->GetSerialNumber()) + " : " + statMsg);
 
     digi[iDigi]->SetDataFormat(DataFormat::ALL);
 
@@ -739,6 +746,11 @@ void Scope::StartScope(){
 
 void Scope::StopScope(){
 
+  /// Only a running scope has anything to stop and restore. The window's close button and the
+  /// destructor call this too; without the guard they wrote the backup from the last scope start
+  /// back to the board -- e.g. WaveSaving of the scope channel, long after the user changed it.
+  if( !scopeRunning ) return;
+
   printf("%s\n", __func__);
 
   updateTraceThread->Stop();
@@ -756,6 +768,7 @@ void Scope::StopScope(){
       digi[i]->fillTraceRing.store(false, std::memory_order_relaxed);
 
       digi[i]->StopACQ();
+      Digitizer2Gen::ChangeGroup group(digi[i], "Scope stop (settings restored)");
       for( int ch2 = 0 ; ch2 < digi[i]->GetNChannels(); ch2 ++){
         digi[i]->WriteValue(PHA::CH::ChannelEnable, channelEnable[i][ch2], ch2);
       }
@@ -1091,16 +1104,12 @@ void Scope::ScopeMakeSpinBox(RSpinBox * &sb, QString str, QGridLayout *layout, i
 
     int ch = cbScopeCh->currentIndex();
     if( chkSetAllChannel->isChecked() ) ch = -1;
-    QString msg;
-    msg = QString::fromStdString(digPara.GetPara()) + "|DIG:"+ QString::number(digi[iDigi]->GetSerialNumber()) + ",CH:" + (ch == -1 ? "All" : QString::number(ch));
-    msg += " = " + QString::number(sb->value());
     if( digi[iDigi]->WriteValue(digPara, sb->ValueString(), ch)){
-      SendLogMsg(msg + "|OK.");
       sb->setStyleSheet("");
       UpdateSettingsFromMemeory();
       UpdateOtherPanels();
     }else{
-      ReportWriteFail(iDigi, sb, msg);
+      ReportWriteFail(sb);
     }
   });
 
@@ -1124,25 +1133,20 @@ void Scope::ScopeMakeComoBox(RComboBox * &cb, QString str, QGridLayout *layout, 
     int iDigi = cbScopeDigi->currentIndex();
     int ch = cbScopeCh->currentIndex();
     if( chkSetAllChannel->isChecked() ) ch = -1;
-    QString msg;
-    msg = QString::fromStdString(digPara.GetPara()) + "|DIG:"+ QString::number(digi[iDigi]->GetSerialNumber()) + ",CH:" + (ch == -1 ? "All" : QString::number(ch));
-    msg += " = " + cb->currentData().toString();
     if( digi[iDigi]->WriteValue(digPara, cb->currentData().toString().toStdString(), ch)){
-      SendLogMsg(msg + "|OK.");
       cb->setStyleSheet("");
       UpdateSettingsFromMemeory();
       UpdateOtherPanels();
     }else{
-      ReportWriteFail(iDigi, cb, msg);
+      ReportWriteFail(cb);
     }
   });
 }
 
 /// A failed write leaves the board unchanged, so refill the widgets from the cache (what the
-/// board reported) rather than leave the rejected value on show, then mark this one red and log why.
-void Scope::ReportWriteFail(int iDigi, QWidget * w, const QString & msg){
-  const std::string & why = digi[iDigi]->GetLastWriteError();
-  SendLogMsg(msg + "|Fail" + (why.empty() ? QString(".") : ": " + QString::fromStdString(why)));
+/// board reported) rather than leave the rejected value on show, then mark this one red (the change
+/// log has already said why).
+void Scope::ReportWriteFail(QWidget * w){
   UpdateSettingsFromMemeory();
   w->setStyleSheet("color:red;");
 }

@@ -286,7 +286,152 @@ static bool SameSetting(const Reg & para, const std::string & wrote, const std::
   }
 }
 
+Digitizer2Gen::ChangeLogger Digitizer2Gen::changeLogger;
+
+/// How many indices a -1 covers for this parameter type (0 = a board setting, no index).
+static int IndexCount(const Reg & para, int nChannels){
+  switch( para.GetType() ){
+    case TYPE::CH   : return nChannels;
+    case TYPE::VGA  : case TYPE::LVDS : return 4;
+    case TYPE::GROUP: return MaxNumberOfGroup;
+    default         : return 0;
+  }
+}
+
+std::string Digitizer2Gen::WhereText(const Reg & para, int ch_index) const {
+  std::string name;
+  switch( para.GetType() ){
+    case TYPE::CH   : name = "CH";    break;
+    case TYPE::VGA  : name = "VGA";   break;
+    case TYPE::LVDS : name = "LVDS";  break;
+    case TYPE::GROUP: name = "Group"; break;
+    default         : return "";
+  }
+  return name + ":" + (ch_index < 0 ? std::string("All") : std::to_string(ch_index));
+}
+
+std::string Digitizer2Gen::MemoryValueText(const Reg & para, int ch_index){
+  const int n = IndexCount(para, nChannels);
+  if( n == 0 || ch_index >= 0 ) return GetSettingValueFromMemory(para, ch_index < 0 ? 0 : ch_index);
+  const std::string first = GetSettingValueFromMemory(para, 0);
+  for( int i = 1; i < n; i++ ){
+    if( GetSettingValueFromMemory(para, i) != first ) return "(mixed)";
+  }
+  return first;
+}
+
+/// Every setting memory holds that can be written (read-only ones such as temperatures are left
+/// out, they change by themselves), in a fixed order so two snapshots compare entry by entry.
+std::vector<Digitizer2Gen::SnapEntry> Digitizer2Gen::SnapshotSettings(){
+  std::vector<SnapEntry> snap;
+  for( const Reg & r : boardSettings ){
+    if( r.ReadWrite() == RW::ReadOnly ) continue;
+    snap.push_back({ &r, -1, r.GetValue() });
+  }
+  for( int i = 0; i < 4; i++ ){
+    if( VGASetting[i].ReadWrite() != RW::ReadOnly ) snap.push_back({ &VGASetting[i], i, VGASetting[i].GetValue() });
+    for( const Reg & r : LVDSSettings[i] ){
+      if( r.ReadWrite() != RW::ReadOnly ) snap.push_back({ &r, i, r.GetValue() });
+    }
+  }
+  for( int i = 0; i < MaxNumberOfGroup; i++ ){
+    if( InputDelay[i].ReadWrite() != RW::ReadOnly ) snap.push_back({ &InputDelay[i], i, InputDelay[i].GetValue() });
+  }
+  for( int i = 0; i < (int) chSettingTable.size(); i++ ){
+    if( chSettingTable[i].ReadWrite() == RW::ReadOnly ) continue;
+    for( int ch = 0; ch < nChannels && ch < MaxNumberOfChannel; ch++ ){
+      if( i < (int) chValue[ch].size() ) snap.push_back({ &chSettingTable[i], ch, chValue[ch][i] });
+    }
+  }
+  return snap;
+}
+
+void Digitizer2Gen::BeginChangeGroup(const std::string & title){
+  if( !changeLogger ) return;
+  if( groupDepth++ > 0 ) return;   // nested: the outer group covers it
+  groupTitle = title;
+  groupBefore = SnapshotSettings();
+  groupFailures.clear();
+}
+
+void Digitizer2Gen::EndChangeGroup(){
+  if( groupDepth == 0 ) return;
+  if( --groupDepth > 0 ) return;
+
+  /// The differences, one per setting and index...
+  struct Diff { const Reg * reg; int index; std::string oldV, newV; };
+  std::vector<Diff> diffs;
+  const std::vector<SnapEntry> after = SnapshotSettings();
+  if( after.size() == groupBefore.size() ){
+    for( size_t i = 0; i < after.size(); i++ ){
+      const SnapEntry & b = groupBefore[i];
+      const SnapEntry & a = after[i];
+      if( SameSettingValue(b.value, a.value, a.reg->GetAnswers().size() >= 3 ? std::fabs(atof(a.reg->GetAnswers()[2].first.c_str())) : 0) ) continue;
+      /// a write-only setting holds nothing until it is first written; that is not a change to show
+      if( b.value.empty() && a.reg->ReadWrite() == RW::WriteOnly ) continue;
+      diffs.push_back({ a.reg, a.index, b.value, a.value });
+    }
+  }
+
+  /// ...then merged: the same setting with the same old -> new on several channels is one line,
+  /// "CH:All" or "CH:1-3,7" (the snapshot lists a setting's channels next to each other)
+  std::vector<SettingChange> changes;
+  for( size_t i = 0; i < diffs.size(); ){
+    const Diff & first = diffs[i];
+    std::vector<int> idx = { first.index };
+    size_t j = i + 1;
+    while( first.index >= 0 && j < diffs.size() && diffs[j].reg == first.reg
+           && diffs[j].oldV == first.oldV && diffs[j].newV == first.newV ){
+      idx.push_back(diffs[j].index);
+      j++;
+    }
+    std::string where = WhereText(*first.reg, first.index);
+    if( idx.size() > 1 ){
+      std::string list;
+      if( (int) idx.size() == IndexCount(*first.reg, nChannels) ){
+        list = "All";
+      }else{
+        for( size_t k = 0; k < idx.size(); ){
+          size_t m = k;
+          while( m + 1 < idx.size() && idx[m+1] == idx[m] + 1 ) m++;
+          if( !list.empty() ) list += ",";
+          list += std::to_string(idx[k]) + (m > k ? "-" + std::to_string(idx[m]) : "");
+          k = m + 1;
+        }
+      }
+      where = where.substr(0, where.find(':') + 1) + list;
+    }
+    changes.push_back({ first.reg->GetPara(), where, first.oldV, first.newV, true, "" });
+    i = j;
+  }
+  changes.insert(changes.end(), groupFailures.begin(), groupFailures.end());
+  groupBefore.clear();
+  groupFailures.clear();
+
+  if( changeLogger ) changeLogger(serialNumber, groupTitle, changes);
+}
+
+/// WriteValueImpl plus the change log: the old value is taken from memory before the write, the
+/// new one after (memory then holds what the board took). Nothing is reported if nothing changed.
 bool Digitizer2Gen::WriteValue(const Reg &para, std::string value, int ch_index){
+  if( !changeLogger ) return WriteValueImpl(para, value, ch_index);
+
+  const std::string oldValue = MemoryValueText(para, ch_index);
+  const bool ok = WriteValueImpl(para, value, ch_index);
+  const std::string newValue = MemoryValueText(para, ch_index);
+
+  if( ok && SameSetting(para, oldValue, newValue) ) return ok;
+
+  SettingChange c{ para.GetPara(), WhereText(para, ch_index), oldValue, ok ? newValue : value, ok, ok ? "" : lastWriteError };
+  if( groupDepth > 0 ){
+    if( !ok ) groupFailures.push_back(c);   // the successes show up in the group's comparison
+  }else{
+    changeLogger(serialNumber, "", { c });
+  }
+  return ok;
+}
+
+bool Digitizer2Gen::WriteValueImpl(const Reg &para, std::string value, int ch_index){
   lastWriteError.clear();
   /// The board refuses some parameters while acquiring (PulsePolarity, the filter times, ...).
   /// Refuse here instead, without touching the board, and say why.

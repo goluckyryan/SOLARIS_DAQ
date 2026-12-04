@@ -195,9 +195,9 @@ wrapped in a `false` / `true` sandwich. Without it, populating a combo triggers 
 `blue` edited-not-committed, `red` write failed, `orange` non-default. A spin box for a FLOAT
 parameter shows as many decimals as its step, and `RSpinBox::ValueString()` writes the fraction.
 
-**A failed write refills the panel.** `ReportWriteFail()` logs the reason, refills every widget
-from the cache — so the box shows what the board really holds, not the rejected value — and
-marks the widget red.
+**A failed write refills the panel.** `ReportWriteFail()` refills every widget from the cache — so
+the box shows what the board really holds, not the rejected value — and marks the widget red. The
+reason is already in the log (section 6).
 
 **What stays editable during a run.** `EnableControl()` keeps a short allow-list editable while a
 board acquires (`IsRunEditable()` in `digiSettingsPanel.cpp`): Threshold, the wave probes and
@@ -213,6 +213,44 @@ their children one by one, the rest are locked whole.
 scope widgets stay live while the scope runs (Threshold, DC offset, Pre-trigger, guards, ...).
 After it, anything the board refuses in run is locked regardless. The lock is re-applied when
 `ChangeDigitizer()` rebuilds the widgets.
+
+## 6. The change log
+
+Every setting change is logged, with the old and the new value:
+
+```
+[12.03 19:40:02] Digi-12345 | TriggerThr, CH:5 : 200 -> 300 |OK.
+[12.03 19:40:09] Digi-12345 | WaveSaving, CH:All : (mixed) -> Always |OK.
+```
+
+**One place does it.** `Digitizer2Gen::WriteValue(Reg, ...)` takes the old value from the cache
+before the write and the new one after, and hands them to the static `Digitizer2Gen::changeLogger`.
+`MainWindow` sets that once at start-up (`LogSettingChanges`), so every board, panel and future
+code path is covered. A write that changes nothing is not logged; a failed write always is, in red
+with the reason. The panels do not log single writes themselves. The command-line tools leave the
+logger unset and pay nothing.
+
+**Many writes at once: `Digitizer2Gen::ChangeGroup`.** Loading a settings file, program-to-default,
+copy, reset, the SOLARIS trigger choice, the Sync Helper, the scope's temporary settings and the
+WaveSaving forced at run start are each wrapped in a group:
+
+```cpp
+Digitizer2Gen::ChangeGroup group(digi[ID], "Load settings file setting_12345_PHA.dat");
+```
+
+While a group is open the single writes are not reported. When it closes, the whole cache is
+compared with its state at the start, and the differences (plus any failed writes) are reported
+under the group's title. Because it compares the cache, it also catches the raw-string writes
+(`ProgramBoard`, `ApplySettings`) — as long as the cache is re-read (`ReadAllSettings`) before the
+group closes. Channels with the same setting and the same old -> new are merged into one line
+(`ChEnable, CH:1-63 : True -> False`, `WaveSaving, CH:All : Always -> OnRequest`). Up to 10 lines
+are listed on screen; a longer list goes to the log file only, with a
+one-line summary on screen. Groups nest: an inner group joins the outer one.
+
+**The log file.** Every log line is also written to `<expDataPath>/Logs/Log_<date_time>.dat` and
+flushed at once, so a crash loses nothing. The file opens as soon as the experiment folder is
+known (with everything logged before it); a new experiment closes it and starts a new file in its
+own `Logs/` folder.
 
 ## Adding a new parameter
 

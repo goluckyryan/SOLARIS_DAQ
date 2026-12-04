@@ -8,6 +8,8 @@
 #include <QMessageBox>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
+#include <QTextDocumentFragment>
 #include <QVariant>
 #include <QCoreApplication>
 #include <QApplication>
@@ -345,6 +347,14 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
   
   LogMsg("<font style=\"color: blue;\"><b>Welcome to SOLARIS DAQ.</b></font>");
 
+  /// Every setting change on any board is logged as old -> new. Through invokeMethod so a write
+  /// from another thread still logs on the GUI thread (from the GUI thread it runs at once).
+  Digitizer2Gen::changeLogger = [this](unsigned int sn, const std::string & title, const std::vector<SettingChange> & changes){
+    QMetaObject::invokeMethod(this, [this, sn, t = QString::fromStdString(title), changes](){
+      LogSettingChanges(sn, t, changes);
+    }, Qt::AutoConnection);
+  };
+
   if( LoadProgramSettings() )  LoadExpNameSh();
 
 }
@@ -354,19 +364,8 @@ MainWindow::~MainWindow(){
   printf("- %s\n", __func__);
 
   LogMsg("Closing SOLARIS DAQ.");
-
-  if( !expDataPath.isEmpty() ){
-    QDir dir(expDataPath + "/Logs/");
-    if( !dir.exists() ) dir.mkpath(".");
-
-    QFile file(expDataPath + "/Logs/Log_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".dat");
-    printf("-------- Save log msg to %s\n", file.fileName().toStdString().c_str());
-    if (file.open(QIODevice::WriteOnly | QIODevice::Text)) {
-      QTextStream stream(&file);
-      stream << logInfo->toPlainText();
-      file.close();
-    }
-  }
+  /// Writes made while closing (the scope restoring its settings, ...) are still logged, so the
+  /// logger is unset and the file closed at the very end, below.
 
   printf("-------- remove %s\n", DAQLockFile);
   remove(DAQLockFile);
@@ -429,6 +428,10 @@ MainWindow::~MainWindow(){
     delete elogTemplate;
     elogTemplate = nullptr;
   }
+
+  /// logInfo is a child widget, alive until after this body, so logging works up to here
+  Digitizer2Gen::changeLogger = nullptr;
+  CloseLogFile();
 
   printf("--- end of %s\n", __func__);
 
@@ -555,10 +558,13 @@ int MainWindow::StartACQ(){
     if( dataFormatID == DataFormat::Raw ){
       /// WaveSaving is deliberately left alone here -- the blob is written verbatim, so whether it
       /// carries traces is the settings panel's call, not the data format's.
-    }else if( dataFormatID == DataFormat::ALL || dataFormatID == DataFormat::OneTrace ){
-      digi[i]->WriteValue(PHA::CH::WaveSaving, "Always", -1);
     }else{
-      digi[i]->WriteValue(PHA::CH::WaveSaving, "OnRequest", -1);
+      const bool withTrace = (dataFormatID == DataFormat::ALL || dataFormatID == DataFormat::OneTrace);
+      const std::string waveSaving = withTrace ? "Always" : "OnRequest";
+      /// logged (if it changes anything) with the reason, so a WaveSaving set in the panel that
+      /// the run overrides does not change silently
+      Digitizer2Gen::ChangeGroup group(digi[i], "Start Run : WaveSaving from the data format");
+      digi[i]->WriteValue(PHA::CH::WaveSaving, waveSaving, -1);
     }
 
     if( chkSaveRun->isChecked() ){
@@ -1035,7 +1041,11 @@ void MainWindow::PromptSettingsRestore(std::vector<SettingsRestore> & pending){
     if( !restore[k]->isChecked() ){ LogMsg("Digi-" + sn + ": kept the board's settings."); continue; }
     LogMsgNow("Digi-" + sn + ": restoring " + QString::number(r.diffs.size()) + " setting(s) from <b>" + r.file + "</b> ...");
     int nWritten = 0;
-    const int nFail = digi[r.digi]->ApplySettings(r.lines, &nWritten);
+    int nFail = 0;
+    { /// ApplySettings re-reads memory, so the group lists what the restore changed (old -> new)
+      Digitizer2Gen::ChangeGroup group(digi[r.digi], "Restore settings from " + QFileInfo(r.file).fileName().toStdString());
+      nFail = digi[r.digi]->ApplySettings(r.lines, &nWritten);
+    }
     if( nFail == 0 ){
       LogMsg("Digi-" + sn + ": restored, " + QString::number(nWritten) + " setting(s) written.");
     }else{
@@ -1174,11 +1184,19 @@ void MainWindow::OpenSyncHelper(){
   bnNoSync->setFixedHeight(40);
   bnMethod1->setFixedHeight(40);
 
+  /// Writes the settings to one board and logs one line for it, with OK or what failed.
+  /// Writes the settings to one board; the change log reports, per board, what changed and what failed.
+  auto WriteSync = [&](unsigned int i, const std::vector<std::pair<Reg, std::string>> & settings){
+    Digitizer2Gen::ChangeGroup group(digi[i], "Sync Helper");
+    for( const auto & [para, value] : settings ) digi[i]->WriteValue(para, value);
+  };
+
   connect(bnNoSync, &QPushButton::clicked, [&](){
+    LogMsg("Sync Helper : <b>No Sync</b>");
     for(unsigned int i = 0; i < nDigi; i++){
-      digi[i]->WriteValue(PHA::DIG::ClockSource, "Internal"); 
-      digi[i]->WriteValue(PHA::DIG::StartSource, "SWcmd");
-      digi[i]->WriteValue(PHA::DIG::SyncOutMode, "Disabled");
+      WriteSync(i, { {PHA::DIG::ClockSource, "Internal"},
+                     {PHA::DIG::StartSource, "SWcmd"},
+                     {PHA::DIG::SyncOutMode, "Disabled"} });
     }
 
     if( digiSetting ) digiSetting->UpdatePanelFromMemory();
@@ -1189,16 +1207,17 @@ void MainWindow::OpenSyncHelper(){
   });
 
   connect(bnMethod1, &QPushButton::clicked, [&](){
-    digi[0]->WriteValue(PHA::DIG::ClockSource, "Internal"); 
-    digi[0]->WriteValue(PHA::DIG::EnableClockOutFrontPanel, "True"); 
-    digi[0]->WriteValue(PHA::DIG::StartSource, "SWcmd");
-    digi[0]->WriteValue(PHA::DIG::SyncOutMode, "Run");
+    LogMsg("Sync Helper : <b>Software CLK-OUT --> CLK-IN</b> (master = Digi-" + QString::number(digi[0]->GetSerialNumber()) + ")");
+    WriteSync(0, { {PHA::DIG::ClockSource, "Internal"},
+                   {PHA::DIG::EnableClockOutFrontPanel, "True"},
+                   {PHA::DIG::StartSource, "SWcmd"},
+                   {PHA::DIG::SyncOutMode, "Run"} });
 
     for(unsigned int i = 1; i < nDigi; i++){
-      digi[i]->WriteValue(PHA::DIG::ClockSource, "FPClkIn"); 
-      digi[i]->WriteValue(PHA::DIG::EnableClockOutFrontPanel, "True"); 
-      digi[i]->WriteValue(PHA::DIG::StartSource, "EncodedClkIn");
-      digi[i]->WriteValue(PHA::DIG::SyncOutMode, "SyncIn");
+      WriteSync(i, { {PHA::DIG::ClockSource, "FPClkIn"},
+                     {PHA::DIG::EnableClockOutFrontPanel, "True"},
+                     {PHA::DIG::StartSource, "EncodedClkIn"},
+                     {PHA::DIG::SyncOutMode, "SyncIn"} });
     }
 
     if( digiSetting ) digiSetting->UpdatePanelFromMemory();
@@ -2108,6 +2127,7 @@ bool MainWindow::LoadProgramSettings(){
 /// experiment folder and the root files on /mnt/data1.
 void MainWindow::UpdateDataPaths(){
   expDataPath  = masterExpDataPath + "/" + expName;
+  OpenLogFile();
   rawDataPath  = expDataPath + "/data_raw/";
   rootDataPath = expDataPath + "/root_data/";
 
@@ -2754,6 +2774,112 @@ void MainWindow::LogMsg(QString msg){
     }
     QScrollBar *v = logInfo->verticalScrollBar();
     v->setValue(v->maximum());
+
+    if( logFile ){
+      /// the file gets the text as shown on screen, without the HTML tags
+      const QString line = logMsgHTMLMode ? QTextDocumentFragment::fromHtml(outputStr).toPlainText() : outputStr;
+      logFile->write((line + "\n").toUtf8());
+      logFile->flush();
+    }
+}
+
+/// Opens expDataPath/Logs/Log_<time>.dat for appending. Does nothing if that experiment's file is
+/// already open. The first file of the session also gets everything logged before it opened
+/// (program settings, etc.); when the experiment changes, the old file is closed with a note.
+void MainWindow::OpenLogFile(){
+  if( expDataPath.isEmpty() ) return;
+
+  const QString logDir = expDataPath + "/Logs/";
+  if( logFile && QFileInfo(logFile->fileName()).absolutePath() == QFileInfo(logDir).absolutePath() ) return;
+
+  const bool firstFile = (logFile == nullptr);
+  if( !firstFile ){
+    LogMsg("Log continues in " + logDir);
+    CloseLogFile();
+  }
+
+  QDir dir(logDir);
+  if( !dir.exists() && !dir.mkpath(".") ){
+    LogMsg("<font style=\"color : red;\">Cannot create <b>" + logDir + "</b>. The log is not saved to a file.</font>");
+    return;
+  }
+
+  QFile * file = new QFile(logDir + "Log_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".dat");
+  if( !file->open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text) ){
+    LogMsg("<font style=\"color : red;\">Cannot open <b>" + file->fileName() + "</b>. The log is not saved to a file.</font>");
+    delete file;
+    return;
+  }
+
+  if( firstFile ){
+    file->write((logInfo->toPlainText() + "\n").toUtf8());
+  }else{
+    file->write(QString("[%1] Log continued from the previous experiment.\n")
+                .arg(QDateTime::currentDateTime().toString("MM.dd hh:mm:ss")).toUtf8());
+  }
+  file->flush();
+  logFile = file;
+
+  LogMsg("Log file : <b>" + logFile->fileName() + "</b>");
+}
+
+void MainWindow::LogToFileOnly(const QString & plainText){
+  if( !logFile ) return;
+  logFile->write(QString("[%1] %2\n").arg(QDateTime::currentDateTime().toString("MM.dd hh:mm:ss"), plainText).toUtf8());
+  logFile->flush();
+}
+
+void MainWindow::LogSettingChanges(unsigned int serialNumber, const QString & title, const std::vector<SettingChange> & changes){
+  if( changes.empty() ) return;
+
+  const QString digiStr = "Digi-" + QString::number(serialNumber);
+
+  /// "Digi-12345 | ChThreshold, CH:5 : 200 -> 300 |OK."
+  auto Line = [&](const SettingChange & c, bool html){
+    auto V = [&](const std::string & s){
+      const QString q = s.empty() ? "(none)" : QString::fromStdString(s);
+      return html ? q.toHtmlEscaped() : q;
+    };
+    QString str = digiStr + " | " + QString::fromStdString(c.para);
+    if( !c.where.empty() ) str += ", " + QString::fromStdString(c.where);
+    str += " : " + V(c.oldValue) + (html ? " -&gt; " : " -> ") + V(c.newValue);
+    if( c.ok ) return str + " |OK.";
+    str += " |Fail" + (c.why.empty() ? QString(".") : ": " + V(c.why));
+    return html ? "<font style=\"color : red;\">" + str + "</font>" : str;
+  };
+
+  if( title.isEmpty() ){
+    for( const SettingChange & c : changes ) LogMsg(Line(c, true));
+    return;
+  }
+
+  int nFail = 0;
+  for( const SettingChange & c : changes ) if( !c.ok ) nFail ++;
+  const int nOK = (int) changes.size() - nFail;
+
+  QString head = digiStr + " | " + title.toHtmlEscaped() + " : " + QString::number(nOK) + " setting(s) changed";
+  if( nFail > 0 ) head += ", <font style=\"color : red;\">" + QString::number(nFail) + " failed</font>";
+
+  /// a short list goes on screen; a long one (a settings file, program defaults) only to the file
+  const bool listOnScreen = ( changes.size() <= 10 || !logFile );
+  if( !listOnScreen ) head += " (the list is in the log file)";
+  LogMsg(head);
+
+  for( const SettingChange & c : changes ){
+    if( listOnScreen || !c.ok ){
+      LogMsg(Line(c, true));
+    }else{
+      LogToFileOnly("    " + Line(c, false));
+    }
+  }
+}
+
+void MainWindow::CloseLogFile(){
+  if( !logFile ) return;
+  printf("-------- close log file %s\n", logFile->fileName().toStdString().c_str());
+  logFile->close();
+  delete logFile;
+  logFile = nullptr;
 }
 
 /// LogMsg, painted at once. For a message followed by blocking work on the GUI thread (opening

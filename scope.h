@@ -266,7 +266,7 @@ private:
   /// Each setting widget with the parameter it writes, rebuilt with the widgets. ScopeControlOnOff
   /// uses it to keep disabled anything the board refuses while acquiring.
   QVector<QPair<QWidget*, Reg>> scopeCtrls;
-  void ReportWriteFail(int iDigi, QWidget * w, const QString & msg);
+  void ReportWriteFail(QWidget * w);
 
   void ChangeDigitizer();
 

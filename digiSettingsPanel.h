@@ -93,7 +93,7 @@ private:
   QHash<QWidget*, Reg> ctrlReg;
   bool EditableNow(int id, QWidget * w) const;
   void LockChildren(int id, QWidget * container);
-  void ReportWriteFail(QWidget * w, const QString & msg);
+  void ReportWriteFail(QWidget * w);
 
   //---------------- Inquiry and copy
   QTabWidget * ICTab; // inquiry and copy

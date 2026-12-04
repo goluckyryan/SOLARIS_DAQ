@@ -4,6 +4,7 @@
 #include <utility>
 
 #include <QFile>
+#include <QFileInfo>
 #include <QLabel>
 #include <QSet>
 #include <QList>
@@ -253,14 +254,9 @@ SOLARISpanel::SOLARISpanel(Digitizer2Gen **digi, unsigned short nDigi,
 
     for(int i = 0; i < (int) mapping.size(); i ++){
       if( i >= nDigi || digi[i]->IsDummy() || !digi[i]->IsConnected() ) continue;
-      QString msg;
-      msg = QString::fromStdString(PHA::CH::CoincidenceLength.GetPara()) + "|DIG:"+ QString::number(digi[i]->GetSerialNumber());
-      msg += ",CH:All = " + QString::number(sbCoinTime->value());
       if( digi[i]->WriteValue(PHA::CH::CoincidenceLength, std::to_string(sbCoinTime->value()))){
-        SendLogMsg(msg + "|OK.");
         sbCoinTime->setStyleSheet("");
       }else{
-        SendLogMsg(msg + "|Fail.");
         sbCoinTime->setStyleSheet("color:red;");
       }
     }
@@ -454,31 +450,18 @@ void SOLARISpanel::CreateDetGroup(int SettingID, QList<int> detIDArray, QGridLay
               if( digiK >= nDigi ) continue;
               int index = (detIDArrayList[k][h] & 0xFF);
 
-              QString msg;
-              msg = QString::fromStdString(para.GetPara()) + "|DIG:"+ QString::number(digi[digiK]->GetSerialNumber());
-              msg += ",CH:" + QString::number(index) + "(" + detTypeNameList[typeID] + ")";
-              msg += " = " + QString::number(spb->value());
-              
               if( digi[digiK]->WriteValue(para, std::to_string(spb->value()), index)){
-                SendLogMsg(msg + "|OK.");
                 spb->setStyleSheet("");
               }else{
-                SendLogMsg(msg + "|Fail.");
                 spb->setStyleSheet("color:red;");
               }
             }
           }
         }
       }else{
-        QString msg;
-        msg = QString::fromStdString(para.GetPara()) + "|DIG:"+ QString::number(digi[digiID]->GetSerialNumber());
-        msg += ",CH:" + QString::number(chID) + "(" + detTypeNameList[typeID] + ")";
-        msg += " = " + QString::number(spb->value());
         if( digi[digiID]->WriteValue(para, std::to_string(spb->value()), chID)){
-          SendLogMsg(msg + "|OK.");
           spb->setStyleSheet("");
         }else{
-          SendLogMsg(msg + "|Fail.");
           spb->setStyleSheet("color:red;");
         }
       }
@@ -501,44 +484,25 @@ void SOLARISpanel::CreateDetGroup(int SettingID, QList<int> detIDArray, QGridLay
               int digiK = (detIDArrayList[k][h] >> 8);
               if( digiK >= nDigi ) continue;
               int index = (detIDArrayList[k][h] & 0xFF);
-              QString msg;
-              msg = QString::fromStdString(PHA::CH::ChannelEnable.GetPara()) + "|DIG:"+ QString::number(digi[digiK]->GetSerialNumber());
-              msg += ",CH:" + QString::number(index) + "(" + detTypeNameList[typeID] + ")";
-              msg += ( state ? " = True" : " = False");
-              
               if( digi[digiK]->WriteValue(PHA::CH::ChannelEnable, state ? "True" : "False", index)){
-                SendLogMsg(msg + "|OK.");
                 enableSignalSlot = false;
 
                 leDisplay[SettingID][digiK][index]->setEnabled(state);
                 sbSetting[SettingID][digiK][index]->setEnabled(state);
                 chkOnOff [SettingID][digiK][index]->setChecked(state);
                 enableSignalSlot = true;
-              }else{
-                SendLogMsg(msg + "|Fail.");
               }
             }
           }
         }
 
       }else{
-        QString msg;
-        msg = QString::fromStdString(PHA::CH::ChannelEnable.GetPara()) + "|DIG:"+ QString::number(digi[digiID]->GetSerialNumber());
-
-        msg += ",CH:" + QString::number(chID) + "(" + detTypeNameList[typeID] + ")";
-        msg += ( state ? " = True" : " = False");
-
-        qDebug() << msg;
-        
         if( digi[digiID]->WriteValue(PHA::CH::ChannelEnable, state ? "True" : "False", chID)){
-          SendLogMsg(msg + "|OK.");
           enableSignalSlot = false;
           leDisplay[SettingID][digiID][chID]->setEnabled(state);
           sbSetting[SettingID][digiID][chID]->setEnabled(state);
           chkOnOff [SettingID][digiID][chID]->setChecked(state);
           enableSignalSlot = true;
-        }else{
-          SendLogMsg(msg + "|Fail.");
         }
       }
 
@@ -601,6 +565,9 @@ void SOLARISpanel::CreateDetGroup(int SettingID, QList<int> detIDArray, QGridLay
 
         if( digi[digiID]->IsDummy() || !digi[digiID]->IsConnected() ) continue;
 
+        /// one log entry per detector: the trigger choice, then the settings it changed
+        Digitizer2Gen::ChangeGroup group(digi[digiID], "SOLARIS panel : Set Trigger = " + cbTrigger[detGroup][slot]->itemText(index).toStdString()
+                                                       + ", Det:" + std::to_string(detID));
         digi[digiID]->WriteValue(PHA::CH::AntiCoincidenceMask, "Disabled", chID);
 
         switch(index){
@@ -638,8 +605,6 @@ void SOLARISpanel::CreateDetGroup(int SettingID, QList<int> detIDArray, QGridLay
             digi[digiID]->WriteValue(PHA::CH::CoincidenceMask, "Disabled", chID);
           }; break;
         }
-
-        SendLogMsg("SOLARIS panel : Set Trigger = " + cbTrigger[detGroup][slot]->itemText(index) + "|Digi:" + QString::number(digi[digiID]->GetSerialNumber()) + ",Det:" + QString::number(detID));
 
       }
       UpdatePanelFromMemory();
@@ -884,6 +849,7 @@ void SOLARISpanel::LoadSettings(){
 
     //*------ search for settings_XXXX.dat
     QString settingFile = digiSettingPath + "/settings_" + QString::number(digi[i]->GetSerialNumber()) + ".dat";
+    Digitizer2Gen::ChangeGroup group(digi[i], "Load settings file " + QFileInfo(settingFile).fileName().toStdString());
     if( digi[i]->LoadSettingsFromFile( settingFile.toStdString().c_str() ) ){
       SendLogMsg("Found setting file <b>" + settingFile + "</b> and loading. please wait.");
       digi[i]->SetSettingFileName(settingFile.toStdString());
