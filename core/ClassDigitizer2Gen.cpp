@@ -401,6 +401,14 @@ int Digitizer2Gen::OpenDigitizer(const char * url){
 
   }else{
     printf(" DPP Type %s is not supported.\n", FPGAType.c_str());
+    /// A firmware this software cannot decode must never count as connected (audit #12):
+    /// close now so IsConnected() is false and the caller treats it as a dummy. The flag is
+    /// forced even if CAEN_FELib_Close failed -- an unsupported board listed as a real one
+    /// is the bug; the leaked handle at worst costs one session, the destructor skips it.
+    /// isConnected is already true at this point (set above, before this branch), so the call
+    /// really does close. Ported from master:e7630b2 #12, 2026-11-06.
+    CloseDigitizer();
+    isConnected = false;
     return -303;
   }
 
@@ -470,9 +478,11 @@ void Digitizer2Gen::AdjustParameterRanges(){
                                      {"SquareWave","Test Pulse (Square Wave)"}});
 
     // AntiCoincidenceMask: VX2730 firmware has issues with ITLA/ITLB
+    /// {"TRGIN",...} not {"TrgIn",...}: the board's canonical value for the CHANNEL-level
+    /// mask params is TRGIN (device tree), same reason as core/DigiParameters.h.
     updateChParam("AntiCoincidenceMask", {{"Disabled","Disabled"},
                                           {"Ch64Trigger","Channel 64-Trigger"},
-                                          {"TrgIn","TRG-IN"},
+                                          {"TRGIN","TRG-IN"},
                                           {"GlobalTriggerSource","Global Trigger Source"}});
   }
 
@@ -1130,6 +1140,11 @@ void Digitizer2Gen::OpenOutFile(std::string fileName, const char * mode){
   snprintf(outFileName, sizeof(outFileName), "%s_%03d.%s", fileName.c_str(), outFileIndex, ext);
   outFile = fopen(outFileName, mode);
   if( outFile == NULL ){
+    /// Set the error flag like the write/rollover failures do: without it SaveDataToFile()
+    /// drops every hit with droppedHitCount stuck at 0 and ReadDataThread's DAQ-log warning
+    /// never fires -- a save run that records nothing would look like "ACQ On" on the GUI.
+    /// Ported from master:9cbd0ae audit #3, 2026-11-06.
+    fileWriteError = true;
     printf("Digitizer2Gen::%s | failed to open file '%s'\n", __func__, outFileName);
     outFileSize = 0;
     return;

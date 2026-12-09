@@ -22,6 +22,8 @@ BrokerServer::BrokerServer() {
   for (int i = 0; i < MaxNumberOfDigitizer; i++) {
     digi[i] = nullptr;
     readThreadStop[i] = false;
+    readThreadDone[i] = true;   /// no thread running yet -> nothing to wait for
+    lastFileWarn[i] = std::chrono::steady_clock::time_point{};  /// warn on first failure
     isSaveData[i] = false;
     dataFormat[i] = DataFormat::Minimum;
     lastPublishedTraceIndex[i] = 0;
@@ -401,6 +403,9 @@ void BrokerServer::HandleStartACQ(const uint8_t* data, size_t len) {
   std::string fileNameBase;
   if (off < len) fileNameBase = UnpackString(data, off);
 
+  /// Counted for the log line only: see the note at the bottom of this function.
+  int nStarted = 0, nSkippedBusy = 0;
+
   int startIdx = 0, endIdx = nDigi;
   if (idx != ALL_DIGITIZERS) {
     if (idx >= nDigi || !digi[idx]) { SendError("invalid digi index"); return; }
@@ -412,6 +417,24 @@ void BrokerServer::HandleStartACQ(const uint8_t* data, size_t len) {
     if (!digi[i] || !digi[i]->IsConnected()) continue;
 
     std::lock_guard<std::mutex> lock(digiMutex[i]);
+
+    /// A START on a board that is already acquiring must not be processed at all.
+    /// Without this the read-thread assignment below is a SECOND live std::thread
+    /// written over a joinable one, and std::thread's assignment operator calls
+    /// std::terminate() on a joinable target: the whole broker dies, taking every
+    /// other digitizer's run with it. Reproduced on the live VX2745 SN 32575
+    /// 2026-12-09 -- two `start 0 1` in a row, broker log ends at
+    /// "terminate called without an active exception", `status` then reports
+    /// "0 digitizer(s)". The guard also stops the save path from re-entering
+    /// OpenOutFile("wb"), which would truncate the running run's own first file.
+    /// acqON is atomic for exactly this: it is written outside digiMutex by
+    /// Start/StopACQ and read here. See ClassDigitizer2Gen.h.
+    if (digi[i]->IsAcqOn()) {
+      PublishLog("Digi-" + std::to_string(digi[i]->GetSerialNumber()) +
+                 " is already acquiring; START ignored.");
+      nSkippedBusy++;
+      continue;
+    }
 
     digi[i]->SetDataFormat(dataFormat);
     this->dataFormat[i] = dataFormat;
@@ -434,13 +457,25 @@ void BrokerServer::HandleStartACQ(const uint8_t* data, size_t len) {
     lastPublishedTraceIndex[i] = digi[i]->traceRingBuffer.index();
 
     // Start read thread
+    // Arm both flags before starting: done must not read true from the previous run while this
+    // one is already looping.
     readThreadStop[i] = false;
+    readThreadDone[i] = false;
     readThread[i] = std::thread(&BrokerServer::ReadDataLoop, this, i);
+    nStarted++;
   }
 
   scalarCountdown = 0; // trigger immediate scalar broadcast
   PublishStatusChange(EVT_ACQ_STARTED, idx);
-  PublishLog("ACQ started");
+  /// Only claim a start if one actually happened. The already-acquiring guard above turns a
+  /// duplicate START into a no-op, and an unconditional "ACQ started" would then be a lie that
+  /// is indistinguishable from a real one on the DAQ log -- the same class of bug as a digitizer
+  /// `OK` that means "accepted", not "set". EVT_ACQ_STARTED is still published either way: clients
+  /// resync their cached ACQ state from it, which is exactly what a rejected START needs too.
+  if (nStarted == 0 && nSkippedBusy > 0)
+    PublishLog("START ignored: already acquiring.");
+  else
+    PublishLog("ACQ started");
   SendOK();
 }
 
@@ -466,8 +501,21 @@ void BrokerServer::HandleStopACQ(const uint8_t* data, size_t len) {
     readThreadStop[i] = true;
     digi[i]->StopACQ();
 
-    // Read thread should exit quickly now (ReadData returns CAEN_FELib_Stop)
-    if (readThread[i].joinable()) readThread[i].join();
+    // Read thread should exit quickly now (ReadData returns CAEN_FELib_Stop).
+    /// Bounded wait, ported from master:9cbd0ae audit #2 and re-implemented: this branch uses
+    /// std::thread, which has no timed join, and detach() is unsafe here (ReadDataLoop touches
+    /// this/digi[]/the open run file, which we are about to close and possibly delete). So past
+    /// the deadline we WARN and then keep waiting -- which is also what master's fix actually
+    /// does, since its second wait() after the timeout is unbounded.
+    if (readThread[i].joinable()) {
+      if( !WaitForReadThreadDone(readThreadDone[i], 10000) ){
+        printf("WARNING: Digi-%d either not responsive or not drained after 10 sec; still waiting.\n",
+               digi[i]->GetSerialNumber());
+        PublishLog("<font style=\"color: red;\"><b>Digi-" + std::to_string(digi[i]->GetSerialNumber()) +
+                   " either not responsive or not drained after 10 sec.</b></font>");
+      }
+      readThread[i].join();
+    }
 
     // Close file if saving
     if (isSaveData[i]) {
@@ -637,6 +685,17 @@ void BrokerServer::HandleShutdown() {
 //^============================================ Background workers
 
 void BrokerServer::ReadDataLoop(int digiIndex) {
+  /// Out-of-range checked BEFORE arming the guard: arming with a bad index would set another
+  /// digitizer's flag and leave this caller's WaitForReadThreadDone() hanging forever.
+  if (digiIndex < 0 || digiIndex >= MaxNumberOfDigitizer) return;
+
+  /// Set on EVERY exit -- break, exception unwinding, or the fall-through -- so a caller waiting
+  /// on it can never hang because this thread left the wrong way.
+  struct DoneGuard {
+    std::atomic<bool> & f;
+    ~DoneGuard(){ f.store(true, std::memory_order_release); }
+  } doneGuard{readThreadDone[digiIndex]};
+
   printf("ReadDataLoop started for digi %d (SN=%d)\n",
          digiIndex, digi[digiIndex]->GetSerialNumber());
 
@@ -649,6 +708,18 @@ void BrokerServer::ReadDataLoop(int digiIndex) {
       if (ret == CAEN_FELib_Success && isSaveData[digiIndex]) {
         digi[digiIndex]->SaveDataToFile();
       }
+    }
+
+    /// A saving run whose file is gone must say so (master:9cbd0ae audit #3, re-homed: master's
+    /// warning lived in ReadDataThread, which this branch never instantiates).
+    /// Outside digiMutex and before the Stop break -- see the note in core/macro.h. PublishLog
+    /// reaches every subscribed client (the CLI prints it as [BROKER] ...; the GUI forwards it to
+    /// the DAQ log), so this is the operator-visible channel in daemon mode.
+    if (isSaveData[digiIndex] && digi[digiIndex]->GetFileWriteError()
+        && FileWarnDue(lastFileWarn[digiIndex])) {
+      PublishLog(FileWarnText(digi[digiIndex]->GetSerialNumber(),
+                              digi[digiIndex]->GetOutFileName(),
+                              digi[digiIndex]->GetDroppedHitCount()));
     }
 
     if (ret == CAEN_FELib_Stop) {

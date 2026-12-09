@@ -14,8 +14,8 @@ LIBS += -lcurl -lCAEN_FELib -lX11 -lzmq -ldl
 
 #=========== for GDB debug
 QMAKE_CXXFLAGS += -g  # for gdb debug
-QMAKE_CXXFLAGS_RELEASE = -O0
-QMAKE_CFLAGS_RELEASE = -O0
+# the -O0 release overrides that lived here shipped an unoptimized production binary
+# (removed 2026-11-06, ported from master:9cbd0ae audit #1; see agent/update_from_master.md 2b)
 
 # Core headers (shared with broker)
 HEADERS += ../core/ClassDigitizer2Gen.h \

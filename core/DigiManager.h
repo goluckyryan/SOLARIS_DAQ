@@ -116,6 +116,13 @@ private:
   Digitizer2Gen* digi[MaxNumberOfDigitizer];
   std::thread    readThread[MaxNumberOfDigitizer];
   std::atomic<bool> readThreadStop[MaxNumberOfDigitizer];
+  /// Set by ReadDataLoop() on its way out. Lets the stop/close paths bound their wait without
+  /// detaching (see WaitForReadThreadDone in macro.h).
+  std::atomic<bool> readThreadDone[MaxNumberOfDigitizer];
+  /// Throttle for the file-open/write-failure warning raised in ReadDataLoop(). Written by that
+  /// thread only. Initialised to the distant past so the FIRST failure warns immediately rather
+  /// than waiting out the 10 s window.
+  std::chrono::steady_clock::time_point lastFileWarn[MaxNumberOfDigitizer];
   bool           isSaveData[MaxNumberOfDigitizer];
   std::mutex     digiMutex[MaxNumberOfDigitizer];
 

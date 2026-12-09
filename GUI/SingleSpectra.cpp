@@ -110,7 +110,7 @@ SingleSpectra::SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QStr
     chkAutoRefresh->setChecked(true);
     chkAutoRefresh->setToolTip("Pick the replot period from the number and type of displayed plots.");
     ctrlLayout->addWidget(chkAutoRefresh, 0, 6);
-    connect(chkAutoRefresh, &QCheckBox::stateChanged, this, [=](int){
+    connect(chkAutoRefresh, QCheckBoxStateSignal, this, [=](){
       if( !isSignalSlotActive ) return;
       UpdateRefreshRate();
     });

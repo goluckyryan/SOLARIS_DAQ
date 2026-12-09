@@ -79,7 +79,12 @@ class Digitizer2Gen {
     bool fileWriteError;
     uint64_t droppedHitCount;
 
-    bool acqON;
+    /// atomic, not bool: StopACQ()/StartACQ() write it from the command thread WITHOUT digiMutex
+    /// (CAEN_FELib_SendCommand must not queue behind the read loop, which holds that mutex while
+    /// blocked in CAEN_FELib_ReadData), while GetScalarSnapshot()/PublishScalar() read it UNDER the
+    /// mutex. A plain bool made that an unguarded cross-thread write. Same reasoning as the
+    /// readThreadStop/readThreadDone flags. 2026-11-09, porting master:9cbd0ae audit #2.
+    std::atomic<bool> acqON;
 
     RawDecoder rawDecoder;
 

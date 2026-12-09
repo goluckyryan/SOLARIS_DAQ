@@ -6,6 +6,8 @@
 #include <QDialog>
 #include <QFileDialog>
 #include <QStorageInfo>
+#include <QMessageBox>
+#include <QFileInfo>
 #include <QDir>
 #include <QFile>
 #include <QRandomGenerator>
@@ -258,6 +260,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
         chkSaveRun->setEnabled(true);
         cbDataFormat->setEnabled(true);
         if(chkSaveRun->isChecked() ) cbAutoRun->setEnabled(true);
+        bnCloseDigitizers->setEnabled(true); // run stopped by hand: chain is done
         if( digiSetting ) digiSetting->EnableControl();
       }
 
@@ -418,6 +421,55 @@ int MainWindow::StartACQ(){
 
   ACQStopButtonPressed = false;
 
+  //=============== free space on the raw-data disk: a saving run needs at least MinFreeSpaceGB
+  /// Checked FIRST, so a refused start burns no run number and asks for no comment. A run that
+  /// fills the disk does not stop: every hit after the failed write is dropped (DAQ-log warning
+  /// only), so refusing to start is the actual guard. Ported from master:223ccaf 2026-11-06;
+  /// replaces the warn-only check that used to sit after the run-number increment.
+  if( chkSaveRun->isChecked() ){
+    /// QStorageInfo is invalid for a path that does not exist yet; the nearest existing parent is
+    /// on the same filesystem.
+    QString probe = QDir::cleanPath(rawDataPath);
+    while( !probe.isEmpty() && !QFileInfo::exists(probe) ){
+      const QString up = QFileInfo(probe).path();
+      if( up == probe ) break;
+      probe = up;
+    }
+    /// The volume that holds rawDataPath, NOT the system disk: QStorageInfo resolves the path
+    /// (following symlinks) to the mount it is on. bytesAvailable() is what this user can write,
+    /// i.e. without the root-reserved blocks.
+    QStorageInfo storage(probe);
+    if( probe.isEmpty() || !storage.isValid() ){
+      LogMsg("<font style=\"color: red;\">Cannot check free space for the raw-data path <b>" + rawDataPath +
+             "</b>. Run not started.</font>");
+      QMessageBox box(QMessageBox::Critical, "Run not started",
+                      "Cannot determine the free space of the disk for the raw data.\n\n"
+                      "Raw-data path: " + rawDataPath + "\n\n"
+                      "The run was not started.", QMessageBox::Ok, this);
+      box.setWindowFlag(Qt::WindowCloseButtonHint, false);
+      box.exec();
+      return 0;
+    }
+    const double availGB = storage.bytesAvailable() / 1024. / 1024. / 1024.;
+    if( availGB < MinFreeSpaceGB ){
+      LogMsg("<font style=\"color: red;\"><b>Only " + QString::number(availGB, 'f', 1) +
+             " GB free on the raw-data disk (" + storage.rootPath() + "), at least " +
+             QString::number(MinFreeSpaceGB, 'f', 0) + " GB is required. Run not started.</b></font>");
+      /// Modal, closed only by OK: a refused start must not go unnoticed in the log panel.
+      QMessageBox box(QMessageBox::Critical, "Run not started: raw-data disk almost full",
+                      "Only " + QString::number(availGB, 'f', 1) + " GB free on the disk for the raw data.\n"
+                      "At least " + QString::number(MinFreeSpaceGB, 'f', 0) + " GB is required to start a run.\n\n"
+                      "Raw-data path: " + rawDataPath + "\n"
+                      "Disk: " + storage.rootPath() + " (" + QString::fromLocal8Bit(storage.device()) + ")\n\n"
+                      "Free some space on that disk, or change the raw-data path, then start again.",
+                      QMessageBox::Ok, this);
+      box.setWindowFlag(Qt::WindowCloseButtonHint, false);   // no title-bar X: answer with OK
+      box.exec();
+      return 0;
+    }
+    LogMsg("Free space on raw-data disk: " + QString::number(availGB, 'f', 1) + " GB.");
+  }
+
   if( chkSaveRun->isChecked() ){
     runID ++;
     leRunID->setText(QString::number(runID));
@@ -472,21 +524,6 @@ int MainWindow::StartACQ(){
 
   }else{
     LogMsg("=========================== Start no-save Run");
-  }
-
-  //=============== free space on the raw-data disk
-  if( chkSaveRun->isChecked() ){
-    QStorageInfo storage(rawDataPath);
-    if( storage.isValid() ){
-      const double availGB = storage.bytesAvailable() / 1024. / 1024. / 1024.;
-      if( availGB < 10. ){
-        LogMsg("<font style=\"color: red;\">WARNING: only " + QString::number(availGB, 'f', 1) +
-               " GB free on the raw-data disk -- a run that fills it up will stop saving "
-               "(hits dropped, file-size label frozen) with no other sign.</font>");
-      }else{
-        LogMsg("Free space on raw-data disk: " + QString::number(availGB, 'f', 1) + " GB.");
-      }
-    }
   }
 
   //============================= start digitizer
@@ -688,6 +725,11 @@ void MainWindow::AutoRun(){
       chkSaveRun->setEnabled(false);
       cbAutoRun->setEnabled(false);
       cbDataFormat->setEnabled(false);
+      /// Close Digitizers frees digi[]; the auto-run timer would then StartACQ() on freed
+      /// boards. Reachable only when no run chain is live, so gate it here and re-enable
+      /// where the chain ends (Stop handler and the single-timed-run gap below).
+      /// Ported from master:9cbd0ae audit #5, 2026-11-06.
+      bnCloseDigitizers->setEnabled(false);
       if( digiSetting ) digiSetting->EnableControl();
     }
     return;
@@ -713,6 +755,7 @@ void MainWindow::AutoRun(){
         chkSaveRun->setEnabled(true);
         cbAutoRun->setEnabled(true);
         cbDataFormat->setEnabled(true);
+        bnCloseDigitizers->setEnabled(true); // timed-run chain is done
         if( digiSetting ) digiSetting->EnableControl();
       }else{
         LogMsg("Wait for 10 sec for next Run....");
@@ -730,6 +773,10 @@ void MainWindow::AutoRun(){
   }
 
   if( isRun == 0 ) return;
+
+  /// Save-mode run chain is live (timed or interval): Close Digitizers must not free the
+  /// boards under the timer's next StartACQ(). See the note in the non-save branch above.
+  bnCloseDigitizers->setEnabled(false);
 
   int timeMiliSec = cbAutoRun->currentData().toInt() * 60 * 1000;
 

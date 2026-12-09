@@ -58,6 +58,12 @@ private:
   // Acquisition threads (one per digitizer)
   std::thread readThread[MaxNumberOfDigitizer];
   std::atomic<bool> readThreadStop[MaxNumberOfDigitizer];
+  /// Set by ReadDataLoop() on every exit, so StopACQ/CloseDigitizer can bound their wait without
+  /// detaching. See WaitForReadThreadDone() in core/macro.h.
+  std::atomic<bool> readThreadDone[MaxNumberOfDigitizer];
+  /// Throttle for the file-open/write-failure warning raised in ReadDataLoop(). That thread only.
+  /// Epoch-initialised in the ctor so the first failure warns at once.
+  std::chrono::steady_clock::time_point lastFileWarn[MaxNumberOfDigitizer];
   bool isSaveData[MaxNumberOfDigitizer];
   int  dataFormat[MaxNumberOfDigitizer]; // current data format per digitizer
 

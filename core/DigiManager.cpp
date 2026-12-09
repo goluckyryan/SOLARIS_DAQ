@@ -9,6 +9,8 @@ DigiManager::DigiManager(Mode mode) : mode(mode), nDigi(0), client(nullptr) {
   for (int i = 0; i < MaxNumberOfDigitizer; i++) {
     digi[i] = nullptr;
     readThreadStop[i] = false;
+    readThreadDone[i] = true;   /// no thread running yet -> nothing to wait for
+    lastFileWarn[i] = std::chrono::steady_clock::time_point{};  /// warn on first failure
     isSaveData[i] = false;
   }
   if (mode == Mode::Broker) {
@@ -110,6 +112,13 @@ void DigiManager::CloseDigitizer(int index) {
       // Stop read thread if running
       if (readThread[index].joinable()) {
         readThreadStop[index] = true;
+        if( !WaitForReadThreadDone(readThreadDone[index], 10000) ){
+          if (onLogMessage) {
+            onLogMessage("Digi-" + std::to_string(digi[index]->GetSerialNumber())
+                         + " <font style=\"color: red;\"><b>Close: read thread not drained "
+                           "after 10 sec; still waiting.</b></font>");
+          }
+        }
         readThread[index].join();
       }
       /// Only once the read thread is joined is it safe to flush the run file. Closing mid-run used
@@ -279,6 +288,14 @@ void DigiManager::StartACQ(int d, int dataFormat, bool saveData, const std::stri
 
   if (mode == Mode::Standalone) {
     if (!digi[d] || digi[d]->IsDummy()) return;
+    /// Same guard as BrokerServer::HandleStartACQ: assigning a second std::thread over a
+    /// joinable one calls std::terminate() and takes the process down. Guard on acqON
+    /// (atomic) rather than on the run file, so a no-save run is covered too.
+    if (digi[d]->IsAcqOn()) {
+      if (onLogMessage) onLogMessage("Digi-" + std::to_string(digi[d]->GetSerialNumber()) +
+                                     " is already acquiring; START ignored.");
+      return;
+    }
     digi[d]->SetDataFormat(dataFormat);
     if (saveData && !fileNameBase.empty()) {
       digi[d]->OpenOutFile(fileNameBase);
@@ -286,8 +303,10 @@ void DigiManager::StartACQ(int d, int dataFormat, bool saveData, const std::stri
     isSaveData[d] = saveData;
     digi[d]->StartACQ();
 
-    // Launch read thread
+    // Launch read thread. Arm both flags before starting: done must not be readable as true
+    // from a previous run while this one is already looping.
     readThreadStop[d] = false;
+    readThreadDone[d] = false;
     readThread[d] = std::thread(&DigiManager::ReadDataLoop, this, d);
 
   } else {
@@ -305,14 +324,28 @@ void DigiManager::StopACQ(int d) {
   if (mode == Mode::Standalone) {
     if (!digi[d] || digi[d]->IsDummy()) return;
 
-    {
-      std::lock_guard<std::mutex> lock(digiMutex[d]);
-      digi[d]->StopACQ();
-    }
+    /// Ask the loop to exit FIRST. ReadDataLoop() holds digiMutex[d] while blocked in
+    /// CAEN_FELib_ReadData(), so setting the flag after StopACQ() made the exit depend on an
+    /// iteration that may never come. The flag is atomic and needs no lock.
+    readThreadStop[d] = true;
 
-    // Wait for read thread
+    /// CAEN_FELib_StopACQ is a control command; the read loop is documented as safe to run
+    /// alongside it (broker/BrokerServer.cpp does the same, "CAEN commands are thread-safe").
+    digi[d]->StopACQ();
+
+    // Wait for read thread, bounded -- see WaitForReadThreadDone in macro.h for why this is a
+    /// warning cap and not a hard cap, and why detach() is not an option here.
     if (readThread[d].joinable()) {
-      readThreadStop[d] = true;
+      if( !WaitForReadThreadDone(readThreadDone[d], 10000) ){
+        /// Wording differs from master's "force stop" deliberately: master's next act is Stop() plus
+        /// an unbounded wait(). Here the stop flag was already set above, so there is nothing left
+        /// to force -- we warn and then keep waiting for the drain.
+        if (onLogMessage) {
+          onLogMessage("Digi-" + std::to_string(digi[d]->GetSerialNumber())
+                       + " <font style=\"color: red;\"><b>not responsive or not drained after "
+                         "10 sec; still waiting for the read thread.</b></font>");
+        }
+      }
       readThread[d].join();
     }
 
@@ -583,7 +616,18 @@ Digitizer2Gen* DigiManager::GetDigitizer(int d) {
 
 //============================================ Internal
 void DigiManager::ReadDataLoop(int digiIndex) {
-  if (digiIndex < 0 || digiIndex >= MaxNumberOfDigitizer || !digi[digiIndex]) return;
+  /// Validate the index BEFORE arming the guard: arming with an out-of-range index would set some
+  /// OTHER digitizer's flag and let this caller hang forever.
+  if (digiIndex < 0 || digiIndex >= MaxNumberOfDigitizer) return;
+
+  /// Set on EVERY exit below -- the early return, a break, or an exception unwinding run() -- so a
+  /// caller waiting on WaitForReadThreadDone() can never hang because we left the wrong way.
+  struct DoneGuard {
+    std::atomic<bool> & f;
+    ~DoneGuard(){ f.store(true, std::memory_order_release); }
+  } doneGuard{readThreadDone[digiIndex]};
+
+  if (!digi[digiIndex]) return;
 
   if (onLogMessage) {
     onLogMessage("Digi-" + std::to_string(digi[digiIndex]->GetSerialNumber())
@@ -599,6 +643,21 @@ void DigiManager::ReadDataLoop(int digiIndex) {
 
       if (ret > 0 && isSaveData[digiIndex]) {
         digi[digiIndex]->SaveDataToFile();
+      }
+    }
+
+    /// A saving run whose file is gone must say so (master:9cbd0ae audit #3, re-homed: master's
+    /// warning lived in ReadDataThread, which this branch never instantiates).
+    /// BEFORE the break below, and outside the save branch: a dropped-hit condition frequently
+    /// arrives together with a negative ret (the loop is about to exit), and anything placed after
+    /// that break is unreachable -- which is the same dead-warning mistake as master's
+    /// ReadDataThread site. Also outside digiMutex; see the note in macro.h.
+    if (isSaveData[digiIndex] && digi[digiIndex]->GetFileWriteError()
+        && FileWarnDue(lastFileWarn[digiIndex])) {
+      if (onLogMessage) {
+        onLogMessage(FileWarnText(digi[digiIndex]->GetSerialNumber(),
+                                  digi[digiIndex]->GetOutFileName(),
+                                  digi[digiIndex]->GetDroppedHitCount()));
       }
     }
 

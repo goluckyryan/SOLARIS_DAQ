@@ -71,7 +71,17 @@ unsigned short       e_f[MAX_MULTI] = {0};
 unsigned short   lowFlag[MAX_MULTI] = {0};
 unsigned short  highFlag[MAX_MULTI] = {0};
 int             traceLen[MAX_MULTI] = {0};
-int trace[MAX_MULTI][MAX_TRACE_LEN] = {0};
+/// calloc, not a zero-filled std::vector and not a static 2-D array: a 1 GB calloc is served by
+/// mmap with already-zero demand pages, so only the rows actually written become resident, and --
+/// unlike the static array this replaces -- nothing is reserved at all when saveTrace is 0.
+///   - the stride stays MAX_TRACE_LEN, so the on-disk layout is byte-for-byte what it was;
+///   - the buffer is sized once, before tree->Branch() captures its address, and never resized
+///     afterwards -- a reallocation would silently leave the branch pointing at freed memory;
+///   - calloc starts all-zero, matching the zeroed BSS it replaces, so the bytes written past
+///     traceLen[multi] are unchanged too.
+/// Ported from master:918fccf 2026-11-11 (update_from_master.md 2b).
+int * traceBuf = nullptr;
+inline int * traceRow(unsigned int m){ return traceBuf + (size_t) m * MAX_TRACE_LEN; }
 
 void fillData(int &fileID, const bool &saveTrace){
   if( multi >= MAX_MULTI ) {
@@ -92,7 +102,7 @@ void fillData(int &fileID, const bool &saveTrace){
   if( saveTrace ){
     traceLen[multi] = hit[fileID]->traceLenght;
     for( int i = 0; i < TMath::Min(traceLen[multi], MAX_TRACE_LEN); i++){
-      trace[multi][i] = hit[fileID]->analog_probes[0][i];
+      traceRow(multi)[i] = hit[fileID]->analog_probes[0][i];
     }
   }
 
@@ -249,8 +259,15 @@ int main(int argc, char ** argv){
   tree->Branch("highFlag",  highFlag, "highFlag[multi]/s");
 
   if( saveTrace){
+    /// Must be allocated before Branch() takes the address, and never resized after.
+    traceBuf = (int *) calloc((size_t) MAX_MULTI * MAX_TRACE_LEN, sizeof(int));
+    if( traceBuf == nullptr ){
+      printf("cannot allocate the trace buffer (%.1f GB). Abort.\n",
+             (double) MAX_MULTI * MAX_TRACE_LEN * sizeof(int) / 1e9);
+      return -1;
+    }
     tree->Branch("traceLen",  traceLen, "traceLen[multi]/I");
-    tree->Branch("trace",        trace, Form("trace[multi][%d]/I", MAX_TRACE_LEN));
+    tree->Branch("trace",      traceBuf, Form("trace[multi][%d]/I", MAX_TRACE_LEN));
     tree->GetBranch("trace")->SetCompressionSettings(205);
   }
 
@@ -383,6 +400,8 @@ int main(int argc, char ** argv){
   delete [] reader;
   delete [] hit;
   outRootFile->Close();
+  free(traceBuf);   // after Close(): the tree reads the branch address until then
+  traceBuf = nullptr;
 
   return 0;
 }

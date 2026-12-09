@@ -188,6 +188,18 @@ namespace PHA{
                                                                                   {"SINedge", "S-IN Edge"},
                                                                                   {"SWcmd", "Software"},
                                                                                   {"LVDS", "LVDS"}}, ANSTYPE::STR); 
+    //^=================================
+    /// DO NOT "normalise" the TRG-IN token below or in TrgOutMode / GPIOMode to "TRGIN".
+    /// The board's canonical spelling is PER PARAMETER, verified 2026-11-09 against
+    /// DAQ:agent/data/devt_vx2745.json (the VX2745 device tree):
+    ///   DIGITIZER-level (/par/...)  /par/GlobalTriggerSource, /par/TrgOutMode, /par/GPIOMode
+    ///                      -> allowed value is  "TrgIn"   (mixed case)   <-- these three
+    ///   CHANNEL-level      ch/N/par/{Wave,Event}TriggerSource, {Anti,}CoincidenceMask
+    ///                      -> allowed value is  "TRGIN"   (all caps)  -- see ~line 572
+    /// FELib accepts either case and normalises, so this is not a write-correctness issue; it
+    /// matters for anything that compares the header value to a value READ BACK from the board
+    /// (exact string compare, e.g. master:e7630b2's write-readback) and for combo-box
+    /// findData(), which is case-SENSITIVE by default. See DAQ:agent/AGENT.md 30.
     const Reg GlobalTriggerSource      ("GlobalTriggerSource", RW::ReadWrite, TYPE::DIG,{{"TrgIn",      "TRG-IN" },    
                                                                                          {"SwTrg",      "Software" },
                                                                                          {"GPIO",       "GPIO" },
@@ -517,7 +529,7 @@ namespace PHA{
                                                                                           {"EnergyFilterBaselineFreeze", "Trap. basline Freeze"}, 
                                                                                           {"EnergyFilterPeaking",        "Peaking"},  
                                                                                           {"EnergyFilterPeakReady",      "Peak Ready"},           
-                                                                                          {"EnergyFilterPileUpGuard",    "Pile-up Guard"},        
+                                                                                          {"EnergyFilterPileupGuard",    "Pile-up Guard"},        
                                                                                           {"EventPileUp",                "Event Pile Up"},        
                                                                                           {"ADCSaturation",              "ADC Saturate"},         
                                                                                           {"ADCSaturationProtection",    "ADC Sat. Protection"},  
@@ -530,7 +542,7 @@ namespace PHA{
                                                                                           {"EnergyFilterBaselineFreeze", "Trap. basline Freeze"}, 
                                                                                           {"EnergyFilterPeaking",        "Peaking"},  
                                                                                           {"EnergyFilterPeakReady",      "Peak Ready"},           
-                                                                                          {"EnergyFilterPileUpGuard",    "Pile-up Guard"},        
+                                                                                          {"EnergyFilterPileupGuard",    "Pile-up Guard"},        
                                                                                           {"EventPileUp",                "Event Pile Up"},        
                                                                                           {"ADCSaturation",              "ADC Saturate"},         
                                                                                           {"ADCSaturationProtection",    "ADC Sat. Protection"},  
@@ -543,7 +555,7 @@ namespace PHA{
                                                                                           {"EnergyFilterBaselineFreeze", "Trap. basline Freeze"}, 
                                                                                           {"EnergyFilterPeaking",        "Peaking"},  
                                                                                           {"EnergyFilterPeakReady",      "Peak Ready"},           
-                                                                                          {"EnergyFilterPileUpGuard",    "Pile-up Guard"},        
+                                                                                          {"EnergyFilterPileupGuard",    "Pile-up Guard"},        
                                                                                           {"EventPileUp",                "Event Pile Up"},        
                                                                                           {"ADCSaturation",              "ADC Saturate"},         
                                                                                           {"ADCSaturationProtection",    "ADC Sat. Protection"},  
@@ -556,7 +568,7 @@ namespace PHA{
                                                                                           {"EnergyFilterBaselineFreeze", "Trap. basline Freeze"}, 
                                                                                           {"EnergyFilterPeaking",        "Peaking"},  
                                                                                           {"EnergyFilterPeakReady",      "Peak Ready"},           
-                                                                                          {"EnergyFilterPileUpGuard",    "Pile-up Guard"},        
+                                                                                          {"EnergyFilterPileupGuard",    "Pile-up Guard"},        
                                                                                           {"EventPileUp",                "Event Pile Up"},        
                                                                                           {"ADCSaturation",              "ADC Saturate"},         
                                                                                           {"ADCSaturationProtection",    "ADC Sat. Protection"},  
@@ -569,7 +581,7 @@ namespace PHA{
 
 
     const Reg EventTriggerSource      ("EventTriggerSource", RW::ReadWrite, TYPE::CH, {{"GlobalTriggerSource",   "Global Trigger Source"}, 
-                                                                                       {"TrgIn",                 "TRG-IN"}, 
+                                                                                       {"TRGIN",                 "TRG-IN"}, 
                                                                                        {"SwTrg",             "Software Trigger"}, 
                                                                                        {"ChSelfTrigger",         "Channel Self-Trigger"}, 
                                                                                        {"Ch64Trigger",           "Channel 64-Trigger"}, 
@@ -583,7 +595,7 @@ namespace PHA{
                                                                                       {"ADCUnderSaturation", "ADC Under Saturation"},
                                                                                       {"Disabled", "Disabled"}});
     const Reg WaveTriggerSource       ("WaveTriggerSource", RW::ReadWrite, TYPE::CH, {{"GlobalTriggerSource",  "Global Trigger Source"}, 
-                                                                                      {"TrgIn",                "TRG-IN"}, 
+                                                                                      {"TRGIN",                "TRG-IN"}, 
                                                                                       {"ExternalInhibit",      "External Inhibit"}, 
                                                                                       {"ADCUnderSaturation",   "ADC Under Saturation"}, 
                                                                                       {"ADCOverSaturation",    "ADC Over Saturation"}, 
@@ -603,13 +615,13 @@ namespace PHA{
                                                                                   {"EnergySkim", "Only in Energy Skim Range"}});
     const Reg CoincidenceMask         ("CoincidenceMask", RW::ReadWrite, TYPE::CH, {{"Disabled", "Disabled"},
                                                                                     {"Ch64Trigger", "Channel 64-Trigger"},
-                                                                                    {"TrgIn", "TRG-IN"},
+                                                                                    {"TRGIN", "TRG-IN"},
                                                                                     {"GlobalTriggerSource", "Global Trigger"},
                                                                                     {"ITLA", "ITLA"},
                                                                                     {"ITLB", "ITLB"}});
     const Reg AntiCoincidenceMask     ("AntiCoincidenceMask", RW::ReadWrite, TYPE::CH,{{"Disabled", "Disabled"},
                                                                                        {"Ch64Trigger", "Channel 64-Trigger"},
-                                                                                       {"TrgIn", "TRG-IN"},
+                                                                                       {"TRGIN", "TRG-IN"},
                                                                                        {"GlobalTriggerSource", "Global Trigger"},
                                                                                        {"ITLA", "ITLA"},
                                                                                        {"ITLB", "ITLB"}});

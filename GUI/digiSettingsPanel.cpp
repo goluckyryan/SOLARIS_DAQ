@@ -328,7 +328,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         for( int i = 0; i < (int) PHA::DIG::StartSource.GetAnswers().size(); i++){
           ckbStartSource[iDigi][i] = new QCheckBox( QString::fromStdString((PHA::DIG::StartSource.GetAnswers())[i].second), digiTab[iDigi]);
           boardLayout->addWidget(ckbStartSource[iDigi][i], rowId, 1 + i);
-          connect(ckbStartSource[iDigi][i], &QCheckBox::stateChanged, this, &DigiSettingsPanel::SetStartSource);
+          connect(ckbStartSource[iDigi][i], QCheckBoxStateSignal, this, &DigiSettingsPanel::SetStartSource);
         }
 
         //-------------------------------------
@@ -340,7 +340,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         for( int i = 0; i < (int) PHA::DIG::GlobalTriggerSource.GetAnswers().size(); i++){
           ckbGlbTrgSource[iDigi][i] = new QCheckBox( QString::fromStdString((PHA::DIG::GlobalTriggerSource.GetAnswers())[i].second), digiTab[iDigi]);
           boardLayout->addWidget(ckbGlbTrgSource[iDigi][i], rowId, 1 + i%5);
-          connect(ckbGlbTrgSource[iDigi][i], &QCheckBox::stateChanged, this, &DigiSettingsPanel::SetGlobalTriggerSource);
+          connect(ckbGlbTrgSource[iDigi][i], QCheckBoxStateSignal, this, &DigiSettingsPanel::SetGlobalTriggerSource);
           if ( i ==  4) rowId++; 
         }
 
@@ -1403,7 +1403,10 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
       connect(pbCopyChannel, &QPushButton::clicked, this, [=](){ 
       
         int chFromIndex = -1;
-        for( int i = 0 ; i < MaxNumberOfChannel ; i++){
+        /// Bound = the widgets' creation loop (digiManager->GetNChannels(0)); on a 32-ch digi[0]
+        /// the entries beyond it were never assigned -- dereferencing them is UB.
+        /// Ported from master:9cbd0ae audit #6, 2026-11-06.
+        for( int i = 0 ; i < (int)digiManager->GetNChannels(0) ; i++){
           if( rbCopyChFrom[i]->isChecked() ){
             chFromIndex = i;
             break;
@@ -1411,7 +1414,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         }
         if( chFromIndex < 0 ) return;
 
-        for( int i = 0; i < MaxNumberOfChannel; i++){
+        for( int i = 0; i < (int)digiManager->GetNChannels(0); i++){
           if( chkChTo[i]->isChecked() ) CopyChannelSettings(cbCopyDigiFrom->currentIndex(), chFromIndex, cbCopyDigiTo->currentIndex(), i );
         }
         SendLogMsg("------ done");
@@ -3454,7 +3457,10 @@ bool DigiSettingsPanel::CheckDigitizersCanCopy(){
 void DigiSettingsPanel::CheckRadioAndCheckedButtons(){
 
   int chFromIndex = -1;
-  for( int i = 0 ; i < MaxNumberOfChannel ; i++){
+  /// Bound = the widgets' creation loop, not MaxNumberOfChannel: entries beyond
+  /// digiManager->GetNChannels(0) were never assigned (UB on a 32-ch digi[0]).
+  const int nCh = (int)digiManager->GetNChannels(0);
+  for( int i = 0 ; i < nCh ; i++){
     rbCopyChFrom[i]->setStyleSheet("");
     if( rbCopyChFrom[i]->isChecked() && cbCopyDigiFrom->currentIndex() == cbCopyDigiTo->currentIndex()){
       chFromIndex = i;
@@ -3464,11 +3470,11 @@ void DigiSettingsPanel::CheckRadioAndCheckedButtons(){
     }
   }
 
-  for( int i = 0 ; i < MaxNumberOfChannel ; i++)  chkChTo[i]->setEnabled(true);
+  for( int i = 0 ; i < nCh ; i++)  chkChTo[i]->setEnabled(true);
   if( chFromIndex >= 0 && cbCopyDigiFrom->currentIndex() == cbCopyDigiTo->currentIndex() ) chkChTo[chFromIndex]->setEnabled(false);
 
   bool isToIndexCleicked = false;
-  for( int i = 0 ; i < MaxNumberOfChannel ; i++){
+  for( int i = 0 ; i < nCh ; i++){
     if( chkChTo[i]->isChecked() ){
       isToIndexCleicked = true;
       chkChTo[i]->setStyleSheet("color : blue;");
@@ -3504,7 +3510,7 @@ bool DigiSettingsPanel::CopyBoardSettings(){
   if( !CheckDigitizersCanCopy() ) return false;
 
   SendLogMsg("Copy Settings from DIG:" +  QString::number(digiManager->GetSerialNumber(digiFromIndex)) + " to DIG:" +  QString::number(digiManager->GetSerialNumber(digiToIndex)));
-  for( int i = 0; i < MaxNumberOfChannel; i++){
+  for( int i = 0; i < (int)digiManager->GetNChannels(0); i++){  /// bound = the chkChTo creation loop
   if( chkChTo[i]->isChecked() ){
     //Copy setting
     for( int k = 0; k < (int) PHA::DIG::AllSettings.size(); k ++){
