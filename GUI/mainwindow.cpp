@@ -1976,7 +1976,9 @@ bool MainWindow::LoadProgramSettings(){
         case 14 : ElogNameSameAsExp = (line == "SameAsExp" ? true : false); break;
         /// the broker fields sit after the elog block, so a programSettings.txt written by the
         /// standalone build still reads correctly here and simply stops at 14.
-        case 15 : useBrokerMode  = (line == "1"); break;
+        // index MUST match ProgramSettingsBrokerModeIndex in core/macro.h -- see the
+        // drift note there. GUI/main.cpp reads the same field to decide the DAQ lock.
+        case ProgramSettingsBrokerModeIndex : useBrokerMode  = (line == "1"); break;
         case 16 : brokerIP       = line; break;
         case 17 : brokerCmdPort  = line.toInt(); break;
         case 18 : brokerPubPort  = line.toInt(); break;

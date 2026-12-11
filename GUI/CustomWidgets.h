@@ -7,6 +7,8 @@
 #include <QComboBox>
 #include <QWheelEvent>
 #include <QString>
+#include <cmath>
+#include <string>
 
 //^=======================================
 class RComboBox : public QComboBox{
@@ -37,6 +39,17 @@ class RSpinBox : public QDoubleSpinBox{
         setToolTip("(" + QString::number(min) + " - " + QString::number(maximum()) + ", " + QString::number(singleStep()) + ")");
       }
       setToolTipDuration(-1);
+    }
+
+    /// The value as the board should receive it: a decimal box keeps its fraction (1.234 stays
+    /// 1.234, never 1), an integer box is rounded. master:6b5b8d4 (P33), same name and body as
+    /// master so the merge is a no-op. The old call-site cast was to_string((int)spb->value()),
+    /// which truncated EVERY decimal box -- Fine Gain (setDecimals(3), :1891) wrote 1.234 as 1,
+    /// then the success branch refilled the box from the cache so the user saw 1.000 unexplained.
+    /// Keyed on decimals(), NOT on the parameter: InputDelay's /8 tick conversion is separate.
+    std::string ValueString() const {
+      return decimals() > 0 ? QString::number(value(), 'f', decimals()).toStdString()
+                            : std::to_string((long long) std::llround(value()));
     }
 
     void SetStyleNormal() { setStyleSheet(""); }

@@ -6,6 +6,37 @@
 #define MaxNumberOfDigitizer 20
 #define DAQLockFile "DAQLock.dat"
 #define PIDFile  "pid.dat"
+
+/// Index of the broker-mode flag in the POSITIONAL programSettings.txt.
+/// DAQ:docs/experiment-workflow.md sec.1 is the field table; this constant is the machine-
+/// readable half of it.
+///
+/// HOW THIS VALUE IS USED, because it is not how it looks. It is WRITE-ONLY at runtime:
+/// parsing it needs the file to reach `count > 15`, but LoadProgramSettings then runs a live ZMQ
+/// ping inside `if( count >= 3 )`, which sets `useBrokerMode = false` unconditionally and true
+/// only on PONG. Any file long enough to carry field 15 is long enough to trigger the ping, so
+/// the parsed value is ALWAYS overwritten -- by the ping result, which was itself written from
+/// the last such result when the dialog was saved. The field records the broker's state at the
+/// moment someone last pressed Save. Nothing reads it as a decision.
+///
+/// Therefore: to know whether a run will be standalone, PROBE (BrokerClient::Probe), do not read
+/// this index. GUI/main.cpp used to read it -- hard-coded as `i == 11`, correct when written
+/// (7dc7c81), then master appended four elog fields at 11-14 (cdf18ee, b20b9dc) and merging master
+/// (8ab8d39, 2026-09-21) renumbered the switch to 15-18 while main.cpp, a DIFFERENT file with no
+/// textual conflict, kept reading 11: it was testing the ELOG PORT for "1". "443" != "1", so the
+/// lock was always taken and a leftover DAQLock.dat refused to open the GUI -- while the settings
+/// panel still reported broker mode correctly, because that reads the switch. No compile error,
+/// no conflict marker, no bad load, and the symptom named a different subsystem.
+///
+/// The constant is kept because the field is still WRITTEN and the table must stay positionally
+/// honest, and because a merge that renumbers the switch must still be able to find every reader.
+/// If you add a field, APPEND it (never insert mid-block, so older files keep loading) and change
+/// this one number.
+#define ProgramSettingsBrokerModeIndex 15
+/// The two neighbours, for the one other reader of this file (GUI/main.cpp). It needs the
+/// ENDPOINT to probe, not the cached flag -- see why above.
+#define ProgramSettingsBrokerIPIndex     16
+#define ProgramSettingsBrokerCmdPortIndex 17
 #define SingleHistogramFillingTime 50  // ms between histogram fill refresh
 #define MinFreeSpaceGB 10.0            // a saving run does not start with less free space on the raw-data disk
 

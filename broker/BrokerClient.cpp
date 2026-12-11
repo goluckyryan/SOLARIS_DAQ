@@ -33,6 +33,18 @@ int BrokerClient::Connect(const std::string& cmdEndpoint,
   zmq_setsockopt(zmqReq, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
   zmq_setsockopt(zmqReq, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
 
+  /// Do NOT remove: without this, probing a DEAD broker hangs the process forever.
+  /// ZMQ_LINGER defaults to -1 (infinite). A REQ socket whose reply timed out still holds an
+  /// unsettled request, and zmq_ctx_destroy() then waits for it indefinitely -- zmq_close()
+  /// itself returns instantly, so the block looks like it is nowhere. Measured 2026-12-10:
+  /// recv EAGAIN at +1001 ms, close +0 ms, ctx_destroy never returns; with LINGER=0 the whole
+  /// sequence finishes in ~1 s. Reachable from any Connect()+failed-Ping() pair, i.e.
+  /// solaris-cli's `ping` against a dead broker, and from BrokerClient::Probe(). MainWindow's
+  /// inline auto-detect never hit it because it built its own socket and set LINGER=0 -- the
+  /// one thing its copy of this code got right.
+  int linger = 0;
+  zmq_setsockopt(zmqReq, ZMQ_LINGER, &linger, sizeof(linger));
+
   if (zmq_connect(zmqReq, cmdEndpoint.c_str()) != 0) {
     lastError = "cannot connect REQ to " + cmdEndpoint + ": " + zmq_strerror(errno);
     return -1;

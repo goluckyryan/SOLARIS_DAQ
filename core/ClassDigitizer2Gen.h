@@ -58,6 +58,16 @@ class Digitizer2Gen {
     unsigned short tick2ns;
     std::string ModelName;
 
+    /// GetValue that reports success separately from the text, so a failed read can never be
+    /// mistaken for a value: ReadValue() hands back the error text AS its string. Needed by the
+    /// write verification, which must not call "Command error" a mismatch.
+    /// master:6b5b8d4.
+    int ReadRaw(const char * parameter, std::string & out, bool verbose);
+
+    /// Why the last typed WriteValue failed, for the caller's log line.
+    /// master:6b5b8d4.
+    std::string lastWriteError;
+
     void Initialization();
 
     uint64_t realTime[MaxNumberOfChannel];
@@ -124,9 +134,30 @@ class Digitizer2Gen {
     /// status, when given, receives the CAEN return code of this one call. Like ErrorMsg(), it is
     /// an out-parameter and not a member: a per-call status must not live in per-object storage.
     std::string  ReadValue(const char * parameter, bool verbose = false, int * status = nullptr);
-    std::string  ReadValue(const Reg para, int ch_index = -1, bool verbose = false); // read digitizer and save to memory
+    std::string  ReadValue(const Reg para, int ch_index = -1, bool verbose = false, int * status = nullptr); // read digitizer and save to memory
     bool         WriteValue(const char * parameter, std::string value, bool verbose = true);
+    /// The value WriteValue will actually send: integer parameters clamped to [min,max] and
+    /// snapped to the parameter's own step. Idempotent, so the typed WriteValue can clamp once
+    /// and then compare the board's read-back against exactly that string. Public so the broker's
+    /// path handler can NAME a clamp instead of mis-attributing it. master:6b5b8d4 (P31).
+    std::string ClampToRange(const char * parameter, std::string value);
     bool         WriteValue(const Reg para, std::string value, int ch_index = -1); // write digituzer and save to memory
+    /// The board write itself, for a value already clamped to range and step.
+    bool         SendToBoard(const char * parameter, std::string value, bool verbose = true);
+    /// Does the board's read-back mean the same setting as what was written? Public so the
+    /// broker's path-based handler can use it too -- a bare != would cry wolf on every
+    /// "1.0" vs "1" and "0xFF" vs "255". master:6b5b8d4 (P32).
+    static bool  SameSetting(const Reg & para, const std::string & wrote, const std::string & back);
+    /// Resolve the Reg for a full path and compare. False only when the parameter is known AND
+    /// the read-back means something else; an unknown path falls back to an exact compare.
+    bool         SameSettingForPath(const char * parameter, const std::string & wrote,
+                                    const std::string & back) const;
+    /// Compare two strings when no Reg exists to say what kind they are -- accept anything that
+    /// agrees numerically or as a token set, so an unknown path can never cause a false mismatch.
+    static bool  UnknowableMeansSame(const std::string & wrote, const std::string & back);
+    /// Why the last typed WriteValue() failed (empty on success). The path overload does not set
+    /// it -- it has no Reg to name the cause by.
+    const std::string & GetLastWriteError() const { return lastWriteError; }
     void         SendCommand(const char * parameter);
     void         SendCommand(std::string shortPara);
 

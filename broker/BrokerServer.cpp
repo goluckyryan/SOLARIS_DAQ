@@ -371,6 +371,43 @@ void BrokerServer::HandleWriteValue(const uint8_t* data, size_t len) {
     std::string readback = digi[idx]->ReadValue(param.c_str(), false, &rbStatus);
     bool rbOk = (rbStatus == CAEN_FELib_Success) && !readback.empty() && readback != "not connected";
     PublishParamChanged(idx, param, rbOk ? readback : value);
+    /// Verify, don't just report. Until now the read-back was read and thrown away: the reply was
+    /// SendOK() on every branch, so a board that stored something else -- a clamp, an adjust, a
+    /// write that went to a different register than the client named -- answered "OK" and the
+    /// client's cache and the caller's script both believed it. This is the same failure as the
+    /// silent clamp this bench's hardest rule is about, one layer up: OK meant "the call returned",
+    /// never "the board has this value".
+    ///
+    /// Only a READABLE path can fail this. rbOk is the gate, deliberately: a wildcard path
+    /// (/ch/0..63/par/X) is write-only on the board and reads back "Command error", and calling
+    /// that a mismatch would report a failure for every bulk write. master does the equivalent by
+    /// verifying a range one index at a time (master:6b5b8d4); a path handler has no Reg to know
+    /// the range, so it verifies what it can read and stays silent about what it cannot.
+    ///
+    /// The compare is SameSettingForPath, not !=: the board rewrites format ("50" vs "50.000000",
+    /// "0xFF" vs "255"), case, and the order of a multi-select, so a bare != rejects writes that
+    /// worked. AGENT.md §13f READBACK-CASE.
+    if (rbOk && !digi[idx]->SameSettingForPath(param.c_str(), value, readback)) {
+      // Broadcast above already carried the board's real value, so every client cache is correct;
+      // it is this one caller that must not be told "OK".
+      //
+      // Name the clamp if that is what happened. The path overload clamps internally, so a
+      // mismatch here is often not the board disagreeing with a sent value -- it is our own
+      // ClampToRange having rewritten the request (write TestPulsePeriod 1 -> step 8 -> 0). The
+      // message must say that, or "board has 0" reads like a hardware fault.
+      const std::string sent = digi[idx]->ClampToRange(param.c_str(), value);
+      std::string why;
+      if (sent != value)
+        why = "clamped to " + sent + " by the parameter's range/step, so the board cannot hold "
+            + value;
+      else
+        why = "board reports " + readback;
+      printf("ReadbackMismatch|%d|%-45s| asked %s, sent %s, board has %s\n",
+             digi[idx]->GetSerialNumber(), param.c_str(), value.c_str(), sent.c_str(),
+             readback.c_str());
+      SendError("WriteValue not applied for " + param + ": asked " + value + ", " + why);
+      return;
+    }
     SendOK();
   } else {
     SendError("WriteValue failed for " + param + " = " + value);

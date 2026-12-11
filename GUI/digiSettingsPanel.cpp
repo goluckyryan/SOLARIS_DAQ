@@ -1,3 +1,4 @@
+#include <cmath>
 #include "digiSettingsPanel.h"
 
 #include <QLabel>
@@ -3105,7 +3106,9 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
 
 
     }else{
-      if( digiManager->WriteValue(ID, para, std::to_string((int)spb->value()), index)){
+      /// ValueString(), not to_string((int)...): master:6b5b8d4 (P33), see RSpinBox::ValueString.
+      /// The InputDelay branch above keeps its own /8 tick conversion -- do not unify them.
+      if( digiManager->WriteValue(ID, para, spb->ValueString(), index)){
         SendLogMsg(msg + "|OK.");
         spb->setStyleSheet("");
         UpdatePanelFromMemory();

@@ -24,7 +24,31 @@ public:
   void Disconnect();
   bool IsConnected() const { return connected; }
 
-  //=== Digitizer management
+  /// Is a broker actually answering on this REQ endpoint? One REQ_PING / RSP_PONG round trip.
+  ///
+  /// Reuses Connect()+Ping() rather than opening its own sockets: Connect() with an empty
+  /// pubEndpoint is already the command-only 1 s-timeout probe path (see its comment), and
+  /// zmq_connect on TCP is lazy -- it returns 0 against a dead broker -- so the Ping() is what
+  /// actually decides. Keep that pairing here rather than trusting Connect()'s return.
+  ///
+  /// This is the ONLY authority on broker mode. programSettings.txt field 15 is not: it is a
+  /// CACHE of the last successful probe, written when the settings dialog is saved, so it goes
+  /// stale the moment anyone starts or stops the broker by hand. GUI/main.cpp used to trust that
+  /// field to decide whether to take the DAQ lock, which is wrong in both directions: broker up
+  /// but field 0 -> the GUI takes a lock it does not need, and a leftover lock file then refuses
+  /// to open it; broker down but field 1 -> the GUI skips the lock, MainWindow's own probe then
+  /// falls back to standalone, and two standalone instances can open the same board.
+  ///
+  /// Qt-free by construction (no Qt types, and zmq.h is only needed by the .cpp), so main.cpp
+  /// can call it before QApplication exists and broker/Makefile can compile this TU with plain
+  /// g++ and no Qt include path.
+  static bool Probe(const std::string& cmdEndpoint){
+    BrokerClient probe;
+    const bool ok = (probe.Connect(cmdEndpoint, std::string()) == 0) && probe.Ping();
+    probe.Disconnect();
+    return ok;
+  }
+
   int  OpenDigitizer(const std::string& url);   // returns digi index or -1
   void CloseDigitizer(int index);
   int  GetNumDigitizers();

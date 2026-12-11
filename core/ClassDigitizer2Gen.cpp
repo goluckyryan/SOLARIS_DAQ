@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <sys/stat.h>
 
 Digitizer2Gen::Digitizer2Gen(){  
@@ -150,32 +152,51 @@ int Digitizer2Gen::FindIndex(const Reg para){
   return -1;
 }
 
-std::string Digitizer2Gen::ReadValue(const char * parameter, bool verbose, int * status){
-  if( status ) *status = CAEN_FELib_GenericError;
-  if( !isConnected ) return "not connected";
+/// GetValue with the return code handed out separately. ReadValue() reports a failed read by
+/// RETURNING ITS TEXT ("not connected", "Command error", any FELib message), which is fine for a
+/// human reading stdout and fatal for anything comparing that string against a written value:
+/// the write-verification would report a mismatch for a read that never happened.
+/// master:6b5b8d4.
+int Digitizer2Gen::ReadRaw(const char * parameter, std::string & out, bool verbose){
+  if( !isConnected ){ out = "not connected"; return CAEN_FELib_GenericError; }
   //printf(" %s|%s \n", __func__, parameter);
   char retValue[256] = {0};
   int ret = CAEN_FELib_GetValue(handle, parameter, retValue);
-  if( status ) *status = ret;
   if (ret != CAEN_FELib_Success) {
     printf("  %s|%d|%-45s| read fail\n", __func__, serialNumber, parameter);
-    return ErrorMsg(__func__, ret);
-  }else{
-    if( verbose ) printf("  %s|%d|%-45s:%s\n", __func__, serialNumber, parameter, retValue);
+    out = ErrorMsg(__func__, ret);
+    return ret;
   }
+  if( verbose ) printf("  %s|%d|%-45s:%s\n", __func__, serialNumber, parameter, retValue);
   if( ModelName == "VX2730" && (strstr(parameter, "ChPreTriggerT") != nullptr
                              || strstr(parameter, "ChRecordLengthT") != nullptr
                              || strstr(parameter, "CFDDelayT") != nullptr
                              || strstr(parameter, "GateLongLengthT") != nullptr
                              || strstr(parameter, "GateShortLengthT") != nullptr
                              || strstr(parameter, "GateOffsetT") != nullptr )){
-    return std::to_string(atoi(retValue) * 4);
+    out = std::to_string(atoi(retValue) * 4);   /// the tick-scaled answer, as ReadValue always returned it
+  }else{
+    out = retValue;
   }
-  return retValue;
+  return CAEN_FELib_Success;
 }
 
-std::string Digitizer2Gen::ReadValue(const Reg para, int ch_index,  bool verbose){
-  std:: string ans = ReadValue(para.GetFullPara(ch_index, nChannels).c_str(), verbose); 
+std::string Digitizer2Gen::ReadValue(const char * parameter, bool verbose, int * status){
+  if( status ) *status = CAEN_FELib_GenericError;
+  std::string ans;
+  int ret = ReadRaw(parameter, ans, verbose);
+  if( status ) *status = ret;
+  return ans;
+}
+
+std::string Digitizer2Gen::ReadValue(const Reg para, int ch_index,  bool verbose, int * status){
+  std::string ans;
+  int ret = ReadRaw(para.GetFullPara(ch_index, nChannels).c_str(), ans, verbose);
+  if( status ) *status = ret;
+  /// A failed read returns the error text to the caller, but it must NEVER land in the cache:
+  /// the panels would display it and the per-run SaveSettingsToFile snapshot would record it as
+  /// the setting. master:6b5b8d4.
+  if( ret != CAEN_FELib_Success ) return ans;
 
   int index = FindIndex(para);
   if( index < 0 ) return ans; // unknown parameter, nothing to cache
@@ -194,40 +215,65 @@ std::string Digitizer2Gen::ReadValue(const Reg para, int ch_index,  bool verbose
   return ans;
 }
 
-bool Digitizer2Gen::WriteValue(const char * parameter, std::string value, bool verbose){
-  if( !isConnected ) return false;
-  //ReadValue(parameter, 1);
-  if( verbose) printf(" %s|%d|%-45s|%s|\n", __func__, serialNumber, parameter, value.c_str());
-
-  // Clamp numeric values to the parameter's valid range before writing
-  // Look up the parameter in settings arrays by matching the base name
+/// The value WriteValue will actually send. Integer parameters only: a FLOAT register is left
+/// alone so a fractional setting survives to the board (EnergyFilterFineGain is FLOAT,
+/// DigiParameters.h:513 -- clamping it would put P33's decimal back through the window).
+///
+/// Extracted from a lambda that lived inside WriteValue(const char*), which meant the clamped
+/// result was DESTROYED on return: the typed WriteValue then cached its own raw argument, so the
+/// panel, GetSettingValueFromMemory() and the per-run settings file all recorded a value the board
+/// never had. master:6b5b8d4 (P31).
+///
+/// Idempotent -- ClampToRange(ClampToRange(x)) == ClampToRange(x) -- which is what lets the typed
+/// WriteValue clamp once and then compare the board against that same string.
+std::string Digitizer2Gen::ClampToRange(const char * parameter, std::string value){
   const char * parName = strrchr(parameter, '/');
   if( parName ) parName++; else parName = parameter;
 
-  auto clampToRange = [&](const std::vector<Reg>& settings) {
-    for( const auto& reg : settings ){
-      if( reg.GetPara() == parName && reg.GetAnswerType() == ANSTYPE::INTEGER ){
-        auto answers = reg.GetAnswers();
-        if( answers.size() >= 3 ){
-          long long minVal = atoll(answers[0].first.c_str());
-          long long maxVal = atoll(answers[1].first.c_str());
-          long long step   = atoll(answers[2].first.c_str());
-          long long val    = atoll(value.c_str());
-          if( val < minVal ) val = minVal;
-          if( val > maxVal ) val = maxVal;
-          if( step > 0 ) val = ((val - minVal + step/2) / step) * step + minVal;
-          value = std::to_string(val);
-        }
-        break;
-      }
-    }
-  };
+  /// The name->index maps exist for exactly this. Scanning the table with string compares was a
+  /// second, divergent way of finding a parameter, and it ran on every write.
+  const bool isCh = strstr(parameter, "/ch/") != nullptr;
+  const std::unordered_map<std::string, int> & map = isCh ? chMap : boardMap;
+  /// chSettings[0] is the template every channel's array is assigned from and is kept current,
+  /// so it is the right table to read RANGES from. (It says nothing about the stale copies on
+  /// channels >= nChannels -- that is P17, a separate defect.)
+  const std::vector<Reg> & settings = isCh ? chSettings[0] : boardSettings;
 
-  if( strstr(parameter, "/ch/") != nullptr ){
-    clampToRange(chSettings[0]);
-  } else {
-    clampToRange(boardSettings);
-  }
+  const int index = LookUp(map, parName);
+  if( index < 0 || index >= (int) settings.size() ) return value;
+  const Reg & reg = settings[index];
+  if( reg.GetAnswerType() != ANSTYPE::INTEGER ) return value;
+  const auto & answers = reg.GetAnswers();
+  if( answers.size() < 3 ) return value;
+  long long minVal = atoll(answers[0].first.c_str());
+  long long maxVal = atoll(answers[1].first.c_str());
+  long long step   = atoll(answers[2].first.c_str());
+  /// Round, do not truncate. atoll() -- what this lambda used, and what master's extracted
+  /// ClampToRange still uses -- TRUNCATES the fraction and then ROUNDS to the step, which is two
+  /// different policies in one function: with step 1 a request of "1.9" became 1 here, while a
+  /// request of "1.4" with step 8 became 0. A register that cannot hold a fraction should get the
+  /// NEAREST integer, consistently. strtod+llround does that and still lands "0.001" on 0.
+  /// Deliberate deviation from master:6b5b8d4 -- see update_from_master.md §3d.
+  long long val    = std::llround(strtod(value.c_str(), nullptr));
+  if( val < minVal ) val = minVal;
+  if( val > maxVal ) val = maxVal;
+  if( step > 0 ) val = ((val - minVal + step/2) / step) * step + minVal;
+  std::string out = std::to_string(val);
+  /// A clamp that changes the value is the silent-clamp trap this bench's hardest rule is about
+  /// ("OK" means accepted, never set). Say so on the same channel as WriteError|, so a caller
+  /// that only checks the bool still has the truth in the log.
+  if( out != value )
+    printf("ClampNotice|%d|%-45s| asked %s, sending %s\n", serialNumber, parameter,
+           value.c_str(), out.c_str());
+  return out;
+}
+
+/// The board write itself, for a value already clamped to range and step. Split from
+/// WriteValue(const char*) so the typed overload can clamp once, verify, and cache exactly what
+/// was sent -- with one function there was no way to pass the clamped value down. master:ab52d29.
+bool Digitizer2Gen::SendToBoard(const char * parameter, std::string value, bool verbose){
+  if( !isConnected ) return false;
+  if( verbose) printf(" %s|%d|%-45s|%s|\n", __func__, serialNumber, parameter, value.c_str());
 
   if( ModelName == "VX2730" && (strstr(parameter, "ChPreTriggerT") != nullptr
                              || strstr(parameter, "ChRecordLengthT") != nullptr
@@ -246,8 +292,199 @@ bool Digitizer2Gen::WriteValue(const char * parameter, std::string value, bool v
   return true;
 }
 
+bool Digitizer2Gen::WriteValue(const char * parameter, std::string value, bool verbose){
+  return SendToBoard(parameter, ClampToRange(parameter, value), verbose);
+}
+
+/// Does the board's read-back mean the same setting as what was written? The board does not echo
+/// our text: it may print a number in another format ("50" vs "50.000000", "0xFF" vs "255"),
+/// reorder or respace a multi-select ("TrgIn | SwTrg" vs "SwTrg|TrgIn"), change case, or round a
+/// float to its hardware step. Compare by meaning, per answer type.
+///
+/// A bare != would reject a SUCCESSFUL write on every one of those. That is not hypothetical:
+/// master measured it live (AGENT.md §13f, READBACK-CASE) and this branch's own wildcard-path
+/// comment (BrokerServer.cpp:366) exists because of a related false alarm. master:6b5b8d4 (P32).
+/// Parse a leading number; false if the string does not start with one.
+static bool sscan(const std::string & s, double & out){
+  char * end = nullptr;
+  out = strtod(s.c_str(), &end);
+  return end != s.c_str();
+}
+
+/// Both sides parse as numbers and mean the same thing, within `tol`.
+static bool NumEqual(const std::string & a, const std::string & b, double tol){
+  auto parseNum = [](const std::string & s, double & out) {
+    char * end = nullptr;
+    out = strtod(s.c_str(), &end);
+    return end != s.c_str();
+  };
+  double x, y;
+  if( !parseNum(a, x) || !parseNum(b, y) ) return false;
+  return std::fabs(x - y) <= tol;
+}
+
+static bool IntEqual(const std::string & a, const std::string & b){
+  auto parseInt = [](const std::string & s, unsigned long long & out) {
+    char * end = nullptr;
+    out = strtoull(s.c_str(), &end, 0); // base 0: accepts 0x.. hex and decimal
+    return end != s.c_str() && *end == '\0';
+  };
+  unsigned long long x, y;
+  return parseInt(a, x) && parseInt(b, y) && x == y;
+}
+
+/// Lower-case, whitespace-free, pipe-separated tokens in sorted order: makes
+/// "TrgIn | SwTrg" and "SwTrg|TrgIn" the same string.
+static bool TokensEqual(const std::string & a, const std::string & b){
+  auto normalize = [](const std::string & s) {
+    std::vector<std::string> items;
+    std::string cur;
+    for( char c : s + "|" ){
+      if( c == '|' ){
+        if( !cur.empty() ) items.push_back(cur);
+        cur.clear();
+      }else if( !isspace((unsigned char) c) ){
+        cur += (char) tolower((unsigned char) c);
+      }
+    }
+    std::sort(items.begin(), items.end());
+    std::string out;
+    for( auto & it : items ) out += it + "|";
+    return out;
+  };
+  return normalize(a) == normalize(b);
+}
+
+bool Digitizer2Gen::SameSetting(const Reg & para, const std::string & wrote, const std::string & back){
+  switch( para.GetAnswerType() ){
+    case ANSTYPE::INTEGER:
+    case ANSTYPE::FLOAT: {
+      double w = 0, b = 0;
+      /// Neither side parsing, or only one parsing, is not a numeric comparison at all: fall
+      /// back to exact text, which is what master does. (A bare atof of a non-number is 0, so
+      /// "0" vs "abc" would otherwise look equal.)
+      if( !sscan(wrote, w) || !sscan(back, b) ) return wrote == back;
+      /// An INTEGER register can read back at the board's own resolution: DCOffset written as 50
+      /// reads 50.001. It matches if it rounds to what was written.
+      if( para.GetAnswerType() == ANSTYPE::INTEGER ) return std::llround(w) == std::llround(b);
+      /// A FLOAT register is rounded by the board to its step (e.g. 74.074 ps): accept anything
+      /// within half a step.
+      double tol = 1e-6 * std::max(1.0, std::fabs(w));
+      if( para.GetAnswers().size() >= 3 ){
+        tol = std::max(tol, std::fabs(atof(para.GetAnswers()[2].first.c_str())) / 2 + 1e-9);
+      }
+      return NumEqual(wrote, back, tol);
+    }
+    case ANSTYPE::BYTE:
+    case ANSTYPE::BINARY:
+      if( IntEqual(wrote, back) ) return true;
+      return TokensEqual(wrote, back);
+    default:
+      return TokensEqual(wrote, back);
+  }
+}
+
+/// A path this table does not know: no Reg, so no answer type, so no correct comparison. An exact
+/// string compare here is the READBACK-CASE false alarm waiting to happen -- the board prints
+/// "50.000000" for what the client wrote as "50" and we would report a mismatch for a write that
+/// worked, which is a WORSE bug than staying quiet about a mismatch we cannot characterise.
+/// Accept if the two agree numerically or as token sets; call it a mismatch only when both
+/// readings are unambiguous and differ. AGENT.md §13f.
+bool Digitizer2Gen::UnknowableMeansSame(const std::string & wrote, const std::string & back){
+  if( wrote == back ) return true;
+  double w = 0, b = 0;
+  const bool wNum = sscan(wrote, w), bNum = sscan(back, b);
+  if( wNum && bNum ){
+    // No step available, so allow the board its own formatting: equal to ~6 significant digits,
+    // or equal once rounded, which is how an INTEGER register reads back at board resolution.
+    const double tol = 1e-6 * std::max(1.0, std::fabs(w));
+    if( NumEqual(wrote, back, tol) ) return true;
+    if( std::llround(w) == std::llround(b) ) return true;
+    return false;
+  }
+  if( wNum != bNum ) return false;          // one numeric, one not: genuinely different
+  return TokensEqual(wrote, back);          // both textual: case / spacing / order may differ
+}
+
+/// SameSetting for a caller that has a PATH and no Reg -- the broker's REQ_WRITE_VALUE handler,
+/// which takes whatever string the client sent. Resolves the path the way SetSettingValueFromPath
+/// does, then delegates. An unresolvable path is NOT a mismatch: fall back to an exact compare so
+/// a name this table does not know cannot fail a write that the board accepted.
+bool Digitizer2Gen::SameSettingForPath(const char * parameter, const std::string & wrote,
+                                       const std::string & back) const {
+  const std::string path(parameter);
+  const char * parName = strrchr(parameter, '/');
+  const std::string name(parName ? parName + 1 : parameter);
+
+  if( path.rfind("/par/", 0) == 0 ){
+    int i = LookUp(boardMap, name);
+    if( i >= 0 && i < (int) boardSettings.size() ) return SameSetting(boardSettings[i], wrote, back);
+    return UnknowableMeansSame(wrote, back);
+  }
+  if( path.rfind("/ch/", 0) == 0 ){
+    int i = LookUp(chMap, name);
+    if( i >= 0 && i < (int) chSettings[0].size() ) return SameSetting(chSettings[0][i], wrote, back);
+    return UnknowableMeansSame(wrote, back);
+  }
+  if( path.rfind("/vga/", 0) == 0 )  return SameSetting(VGASetting[0], wrote, back);
+  if( path.rfind("/group/", 0) == 0 )return SameSetting(InputDelay[0], wrote, back);
+  if( path.rfind("/lvds/", 0) == 0 ){
+    int i = LookUp(LVDSMap, name);
+    if( i >= 0 && i < (int) LVDSSettings[0].size() )
+      return SameSetting(LVDSSettings[0][i], wrote, back);
+  }
+  return UnknowableMeansSame(wrote, back);
+}
+
 bool Digitizer2Gen::WriteValue(const Reg para, std::string value, int ch_index){
-  if( WriteValue(para.GetFullPara(ch_index, nChannels).c_str(), value) || isDummy){
+  lastWriteError.clear();
+  const std::string fullPara = para.GetFullPara(ch_index, nChannels);
+  /// Clamp ONCE, here, so the write, the read-back check and the cache all use one string.
+  /// Clamping inside the path overload instead is what made the clamp invisible: it returned the
+  /// clamped value to nobody. master:6b5b8d4 + ab52d29.
+  value = ClampToRange(fullPara.c_str(), value);
+  if( SendToBoard(fullPara.c_str(), value) || isDummy){
+    /// Verify on the board, not on faith: the board can store something other than what we sent.
+    /// On a MISMATCH the cache is already correct, because verify() reads through ReadValue(),
+    /// which caches the board's answer, and we return false before the SetValue() block below
+    /// runs -- so the panels and the per-run SaveSettingsToFile snapshot show the truth. On a
+    /// MATCH the cache keeps the clamped string we sent, which is what master does and is right
+    /// for a stepped register: DCOffset sent as 50 reads back 50.001, and the setting IS 50.
+    /// WriteOnly registers are skipped.
+    /// Range paths (/ch/0..63/, /vga/0..3/, ...) are write-only on the board -- reading one
+    /// returns "Command error" -- so a write to all of them is verified one index at a time.
+    if( !isDummy && para.ReadWrite() != WriteOnly ){
+      auto verify = [&](int idx) {
+        int st = CAEN_FELib_GenericError;
+        std::string back = ReadValue(para, idx, false, &st);
+        /// Unreadable is NOT a mismatch. A rejected board (not connected, no such parameter)
+        /// must not turn every wildcard write into a reported failure that did not happen --
+        /// see BrokerServer.cpp:366, which learned that the hard way.
+        if( st != CAEN_FELib_Success ) return true;
+        if( SameSetting(para, value, back) ) return true;
+        printf("ReadbackMismatch|%d|%-45s| wrote %s, board has %s\n",
+               serialNumber, para.GetFullPara(idx, nChannels).c_str(), value.c_str(), back.c_str());
+        if( lastWriteError.empty() ) lastWriteError = "board has " + back + " (wrote " + value + ")";
+        return false;
+      };
+      /// How many indices a ch_index of -1 covers for this parameter type.
+      int nIndex = 0;
+      if( ch_index < 0 ){
+        switch( para.GetType() ){
+          case TYPE::CH   : nIndex = nChannels; break;
+          case TYPE::VGA  : case TYPE::LVDS : nIndex = 4; break;
+          case TYPE::GROUP: nIndex = MaxNumberOfGroup; break;
+          case TYPE::DIG  : break;
+        }
+      }
+      bool allSame = true;
+      if( nIndex > 0 ){
+        for( int i = 0; i < nIndex; i++ ) allSame &= verify(i);
+      }else{
+        allSame = verify(ch_index);
+      }
+      if( !allSame ) return false;
+    }
     int index = FindIndex(para);
     if( index != -1 ){    
       switch(para.GetType()){
