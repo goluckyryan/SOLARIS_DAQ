@@ -20,7 +20,7 @@ $(INFLUX_OBJ): $(CORE)/ClassInfluxDB.cpp $(CORE)/ClassInfluxDB.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
 #--- Broker objects ---
-BrokerServer.o: BrokerServer.cpp BrokerServer.h BrokerProtocol.h
+BrokerServer.o: BrokerServer.cpp BrokerServer.h BrokerProtocol.h $(CORE)/macro.h
 	$(CC) $(CFLAGS) -c $<
 
 BrokerClient.o: BrokerClient.cpp BrokerClient.h BrokerProtocol.h

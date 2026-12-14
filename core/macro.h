@@ -139,6 +139,30 @@ namespace Utility{
   }
 }
 
+/// Accepted rate = delta of a monotonically growing hit count over delta of HOST time.
+///
+/// SHARED because this branch has TWO processes computing it. master (235be4e) has one process and
+/// one call site, so its formula cannot disagree with itself; here the broker computes it for
+/// broker mode and the GUI computes it for standalone, and the entire point of P16a is that the two
+/// must not drift apart. A rate that is right in one mode and wrong in the other is worse than a
+/// shared bug -- it looks like the mode, not the maths, is at fault.
+///
+/// WHY HOST TIME, not the board's ChannelRealtime: the count advances when ReadData() DELIVERS a
+/// hit, so it accumulates over the host's interval, not over the stats snapshot's. Pairing a
+/// host-delivered count with the board's clock is what made the old number wrong twice over.
+/// AGENT.md §28b.
+///
+/// Returns 0 -- never a stale value -- when there is no baseline (first tick after start/open) or
+/// the interval is under a second, where tick jitter dominates the division.
+inline double AcceptRateFromDelta(unsigned long long nowCount, unsigned long long prevCount,
+                                  long long nowNs, long long prevNs){
+  if( prevNs <= 0 ) return 0;                     // no baseline yet
+  const long long dtNs = nowNs - prevNs;
+  if( dtNs <= 1000000000LL ) return 0;            // <= 1 s: jitter dominates
+  if( nowCount < prevCount ) return 0;            // count went backwards: re-open or reset
+  return (nowCount - prevCount) * 1e9 / (double)dtNs;
+}
+
 //just to get rip of the warning;
 const unsigned long ksjaldja = Utility::TenBase("0");
 

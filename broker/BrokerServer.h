@@ -73,9 +73,23 @@ private:
   std::atomic<int>  scalarCountdown;
   float scalarIntervalSec;
 
-  // For accept rate calculation
+  // For the elog's <SavedCount>/<Realtime>: the board counters, still transmitted in PUB_SCALAR.
+  // NOT the accept rate any more -- see below. master:235be4e keeps these for exactly this reason.
   uint64_t oldTimeStamp[MaxNumberOfDigitizer][MaxNumberOfChannel];
   uint64_t oldSavedCount[MaxNumberOfDigitizer][MaxNumberOfChannel];
+
+  /// Accept rate, computed from hits the read thread DELIVERED (Digitizer2Gen::GetAcceptedCount),
+  /// not from the board's ChannelSavedCount -- that counter is incremented BEFORE the hardware
+  /// coincidence, so a TRGIN-gated channel reports a rate of events it never accepted.
+  /// AGENT.md §28b measured 15 Hz "saved" against 5 Hz of actual data. P16a, master:235be4e.
+  ///
+  /// Computed HERE rather than in the GUI: in broker mode the GUI's digi[] is a SetDummy placeholder
+  /// whose ring never fills (DigiManager.cpp:62), and the client ring is capped by HIT-CAP
+  /// (PublishHitSummaries batches min(gap,1000) hits/ch/publish and advances the cursor past the
+  /// rest) -- a GUI-side rate would read a permanent 0, or under-count above 10 kHz/ch. Both wrong
+  /// answers are plausible-looking, which is worse than an obvious one.
+  uint64_t oldAcceptedCount[MaxNumberOfDigitizer][MaxNumberOfChannel];
+  int64_t  oldAcceptedTimeNs[MaxNumberOfDigitizer];  /// host steady_clock, one per board; 0 = no baseline
 
   // For hit summary publishing
   unsigned long lastPublishedIndex[MaxNumberOfDigitizer][MaxNumberOfChannel];

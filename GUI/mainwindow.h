@@ -254,6 +254,13 @@ private:
   unsigned long oldSavedCount[MaxNumberOfDigitizer][MaxNumberOfChannel];
   unsigned long oldTimeStamp[MaxNumberOfDigitizer][MaxNumberOfChannel];
 
+  //@------ accept rate, from hits ReadData() actually delivered (see macro.h AcceptRateFromDelta).
+  /// NOT the board's ChannelSavedCount, which counts BEFORE the hardware coincidence. P16a.
+  /// These are the STANDALONE half; broker mode receives its own from PUB_SCALAR, computed by
+  /// BrokerServer::PublishScalar with the same helper. Two processes, one formula.
+  uint64_t oldAcceptedCount[MaxNumberOfDigitizer][MaxNumberOfChannel];
+  int64_t  oldAcceptedTimeNs[MaxNumberOfDigitizer];  /// host steady_clock; 0 = no baseline yet
+
   //@------ last rates seen by UpdateScalar(), for the elog template
   double lastTrgRate[MaxNumberOfDigitizer][MaxNumberOfChannel];
   double lastAcceptRate[MaxNumberOfDigitizer][MaxNumberOfChannel];

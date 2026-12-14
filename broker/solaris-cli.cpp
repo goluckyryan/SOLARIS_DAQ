@@ -1010,7 +1010,10 @@ static int ExecuteCommand(const std::string& line, BrokerClient& client, bool ec
       printf("\n--- Digi %d (SN=%d) ACQ=%s FileSize=%.2f MB ---\n",
              digiIdx, sd.serialNumber, sd.acqOn ? "ON" : "OFF",
              sd.totalFileSize / 1048576.0);
-      printf("%-4s %10s %10s %10s\n", "Ch", "TrgRate", "Accepted", "AccpRate");
+      /// "Accepted" used to head the savedCount column: a RAW BOARD COUNTER printed under a rate
+      /// name, and it counts BEFORE the hardware coincidence (AGENT.md §28b). The real accepted
+      /// rate is the last column. P16a.
+      printf("%-4s %10s %10s %10s\n", "Ch", "TrgRate", "SavedCnt", "Accepted [Hz]");
       for (int ch = 0; ch < sd.nChannels; ch++) {
         if (sd.trgRate[ch] > 0 || sd.savedCount[ch] > 0) {
           printf("%-4d %10u %10lu %10.1f\n", ch,

@@ -187,6 +187,14 @@ class Digitizer2Gen {
     int  ReadStat(); // digitizer update it every 500 msec
     void PrintStat();
     uint32_t GetTriggerCount(int ch) const {return triggerCount[ch];}
+    /// Running total of hits ReadData() delivered on this channel, i.e. AFTER any hardware
+    /// coincidence/veto -- the board's savedEventCount counts BEFORE it (AGENT.md §28b: a TRGIN-gated
+    /// channel read 15 Hz saved for 5 Hz of data). ringBuffer[ch] is pushed once per delivered hit,
+    /// written by the read thread only and never cleared, so this only grows.
+    /// master:235be4e. P16a.
+    uint64_t GetAcceptedCount(int ch) const {
+      return (ch >= 0 && ch < MaxNumberOfChannel) ? ringBuffer[ch].index() : 0;
+    }
     uint64_t GetRealTime(int ch) const {return realTime[ch];}
 
     void Reset();

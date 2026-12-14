@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include <chrono>
 
 #include <zmq.h>
 #include <QLabel>
@@ -59,9 +60,11 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
     }
   }
   for( int i = 0; i < MaxNumberOfDigitizer; i++){
+    oldAcceptedTimeNs[i] = 0;
     for( int ch = 0; ch < MaxNumberOfChannel; ch++){
       lastTrgRate[i][ch] = 0;
       lastAcceptRate[i][ch] = 0;
+      oldAcceptedCount[i][ch] = 0;
     }
   }
 
@@ -532,10 +535,12 @@ int MainWindow::StartACQ(){
   for( int i = nDigi-1 ; i >= 0; i --){
     if( digiManager->IsDummy(i) ) continue;
 
+    oldAcceptedTimeNs[i] = 0;   // first scalar tick of the run only takes the baseline
     for( int ch = 0; ch < std::min((int) digiManager->GetNChannels(i), (int) MaxNumberOfChannel); ch ++) {
       oldTimeStamp[i][ch] = 0;
       lastTrgRate[i][ch] = 0;
       lastAcceptRate[i][ch] = 0;
+      oldAcceptedCount[i][ch] = 0;
     }
 
     if( !useBrokerMode ){
@@ -896,9 +901,11 @@ void MainWindow::OpenDigitizers(){
         LogMsg("Done.");
       }
       int nCh = std::min((int) digiManager->GetNChannels(i), (int) MaxNumberOfChannel);
+      oldAcceptedTimeNs[i] = 0;
       for( int ch = 0; ch < nCh; ch++) {
         oldTimeStamp[i][ch] = 0;
         oldSavedCount[i][ch] = 0;
+        oldAcceptedCount[i][ch] = 0;
       }
     }
 
@@ -935,9 +942,11 @@ void MainWindow::OpenDigitizers(){
         if( maxNumChannelAcrossDigitizer < digiManager->GetNChannels(idx)) maxNumChannelAcrossDigitizer = digiManager->GetNChannels(idx);
 
         int nCh = std::min((int) digiManager->GetNChannels(idx), (int) MaxNumberOfChannel);
+        oldAcceptedTimeNs[idx] = 0;
         for( int ch = 0; ch < nCh; ch++) {
           oldTimeStamp[idx][ch] = 0;
           oldSavedCount[idx][ch] = 0;
+          oldAcceptedCount[idx][ch] = 0;
         }
       }else{
         LogMsg("Cannot open digitizer. Use a dummy with serial number " + QString::number(i) + " and " + QString::number(digiManager->GetNChannels(i)) + " ch.");
@@ -1475,10 +1484,10 @@ void MainWindow::SetUpScalar(){
           scalarLayout->addWidget(lbFileSize[iDigi], rowID, 2*iDigi+1, 1, 2);
           rowID ++;
 
-          QLabel * lbA = new QLabel("Input [Hz]", scalar);
+          QLabel * lbA = new QLabel("Triggers [Hz]", scalar);
           lbA->setAlignment(Qt::AlignCenter);
           scalarLayout->addWidget(lbA, rowID, 2*iDigi+1);
-          QLabel * lbB = new QLabel("Trig. [Hz]", scalar);
+          QLabel * lbB = new QLabel("Accepted [Hz]", scalar);
           lbB->setAlignment(Qt::AlignCenter);
           scalarLayout->addWidget(lbB, rowID, 2*iDigi+2);
       }
@@ -1544,6 +1553,12 @@ void MainWindow::UpdateScalar(){
     if( digiManager->IsDummy(iDigi) ) continue;
 
     auto snap = digiManager->GetScalarSnapshot(iDigi);
+
+    /// Host clock, once per board per tick, read AFTER the snapshot so the interval spans exactly
+    /// the work that produced these counts.
+    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int64_t acceptedBaseNs = oldAcceptedTimeNs[iDigi];
     int nCh = std::min((int) digiManager->GetNChannels(iDigi), (int) MaxNumberOfChannel);
 
     for( int ch = 0; ch < nCh; ch++ ){
@@ -1554,16 +1569,22 @@ void MainWindow::UpdateScalar(){
 
       leTrigger[iDigi][ch]->setText(QString::number(snap.trgRate[ch]));
 
+      /// Accepted rate. BOTH modes now mean the same thing -- hits ReadData() delivered, per second
+      /// of host time -- but they are measured in different processes and cannot share a number:
+      ///   broker mode    -> BrokerServer::PublishScalar counts ITS OWN ring (authoritative).
+      ///                     The GUI's digi[] here is a SetDummy placeholder whose ring never fills,
+      ///                     and the client ring is capped by HIT-CAP (1000 hits/ch/publish), so a
+      ///                     GUI-side count would read 0, or under-count above ~10 kHz/ch. Both
+      ///                     plausible-looking wrong answers. AGENT.md §30.
+      ///   standalone     -> count the local ring here.
+      /// The FORMULA is shared (macro.h AcceptRateFromDelta) so the two cannot drift; only the
+      /// counter's location differs. master:235be4e had one process and needed no such split.
       if( useBrokerMode ){
-        // Broker provides pre-computed accept rate
         localAcceptRate[ch] = snap.acceptRate[ch];
       } else {
-        // Standalone: compute from deltas
-        if( oldTimeStamp[iDigi][ch] > 0 && time - oldTimeStamp[iDigi][ch] > 1e9 && kaka > oldSavedCount[iDigi][ch]){
-          localAcceptRate[ch] = (kaka - oldSavedCount[iDigi][ch]) * 1e9 * 1.0 / (time - oldTimeStamp[iDigi][ch]);
-        }else{
-          localAcceptRate[ch] = 0;
-        }
+        const uint64_t acc = digiManager->GetRingBuffer(iDigi, ch).index();
+        localAcceptRate[ch] = AcceptRateFromDelta(acc, oldAcceptedCount[iDigi][ch], nowNs, acceptedBaseNs);
+        oldAcceptedCount[iDigi][ch] = acc;
       }
 
       /// outside the if: broker mode does not need these to work out the accept rate, but the elog
@@ -1578,6 +1599,8 @@ void MainWindow::UpdateScalar(){
 
       leAccept[iDigi][ch]->setText(QString::number(localAcceptRate[ch],'f', 1));
     }
+
+    oldAcceptedTimeNs[iDigi] = nowNs;   /// baseline for next tick, AFTER every channel read it
 
     lbFileSize[iDigi]->setText(QString::number(snap.totalFileSize/1024./1024.) + " MB");
 

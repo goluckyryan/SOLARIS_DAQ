@@ -27,10 +27,12 @@ BrokerServer::BrokerServer() {
     isSaveData[i] = false;
     dataFormat[i] = DataFormat::Minimum;
     lastPublishedTraceIndex[i] = 0;
+    oldAcceptedTimeNs[i] = 0;
     for (int ch = 0; ch < MaxNumberOfChannel; ch++) {
       oldTimeStamp[i][ch] = 0;
       oldSavedCount[i][ch] = 0;
       lastPublishedIndex[i][ch] = 0;
+      oldAcceptedCount[i][ch] = 0;
     }
   }
 }
@@ -490,7 +492,10 @@ void BrokerServer::HandleStartACQ(const uint8_t* data, size_t len) {
       lastPublishedIndex[i][ch] = digi[i]->ringBuffer[ch].index();
       oldTimeStamp[i][ch] = 0;
       oldSavedCount[i][ch] = 0;
+      oldAcceptedCount[i][ch] = 0;
     }
+    /// First scalar tick of the run only takes the baseline; a rate needs two points.
+    oldAcceptedTimeNs[i] = 0;
     lastPublishedTraceIndex[i] = digi[i]->traceRingBuffer.index();
 
     // Start read thread
@@ -837,6 +842,12 @@ static uint64_t ParseOrZero(const std::string & s) {
 void BrokerServer::PublishScalar(int digiIndex) {
   int nCh = std::min((int)digi[digiIndex]->GetNChannels(), (int)MaxNumberOfChannel);
 
+  /// Host clock, once per publish. The accepted count advances when a hit is DELIVERED, so its
+  /// denominator must be host time, not the board's ChannelRealtime snapshot.
+  const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch()).count();
+  const int64_t acceptedBaseNs = oldAcceptedTimeNs[digiIndex];
+
   std::vector<uint8_t> buf;
   PackHeader(buf, PUB_SCALAR);
   PackU8(buf, static_cast<uint8_t>(digiIndex));
@@ -864,23 +875,24 @@ void BrokerServer::PublishScalar(int digiIndex) {
 
     if (digi[digiIndex]->GetModelName() == "VX2730") { realTime /= 4; }
 
-    if (oldTimeStamp[digiIndex][ch] > 0 &&
-        realTime > oldTimeStamp[digiIndex][ch] &&
-        realTime - oldTimeStamp[digiIndex][ch] > 1000000000ULL &&
-        savedCount > oldSavedCount[digiIndex][ch]) {
-      acceptRate = static_cast<float>(
-        (savedCount - oldSavedCount[digiIndex][ch]) * 1e9 /
-        (realTime - oldTimeStamp[digiIndex][ch]));
-    }
+    /// Accepted = hits this process's read thread delivered, AFTER the hardware coincidence.
+    /// Same helper the GUI's standalone path calls, so the two modes cannot disagree -- the
+    /// formula lives in core/macro.h once. master:235be4e had one process and needed no such rule.
+    const unsigned long long accepted = digi[digiIndex]->GetAcceptedCount(ch);
+    acceptRate = static_cast<float>(
+        AcceptRateFromDelta(accepted, oldAcceptedCount[digiIndex][ch], nowNs, acceptedBaseNs));
 
     oldTimeStamp[digiIndex][ch] = realTime;
     oldSavedCount[digiIndex][ch] = savedCount;
+    oldAcceptedCount[digiIndex][ch] = accepted;
 
     PackU32(buf, trgRate);
     PackU64(buf, savedCount);
     PackFloat(buf, acceptRate);
     PackU64(buf, realTime);
   }
+
+  oldAcceptedTimeNs[digiIndex] = nowNs;   /// baseline for the next tick, AFTER all channels read it
 
   // Footer + board status — brief lock
   {
