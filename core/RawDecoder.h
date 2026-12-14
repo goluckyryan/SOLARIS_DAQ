@@ -153,15 +153,19 @@ private:
       if( pos >= nAggWords ) break;
       uint64_t w0 = words[pos];
 
-      // Check if this is a special event embedded in the aggregate
-      uint8_t topNibble = (w0 >> 60) & 0xF;
-      if( topNibble == 0x3 ){
-        // Special event (Start/Stop Run) embedded
-        uint32_t seWords = w0 & 0xFFFFFFFF;
-        if( seWords == 0 || pos + seWords > nAggWords ) break;
-        pos += seWords;
-        continue;
-      }
+      /// No "[63:60] == 0x3 = embedded special event" test here. Inside an aggregate Word 0 is
+      /// 0 | channel[62:56] | se[55:54] | timestamp[47:0], so channels 48-63 (0x30-0x3F) carry
+      /// that nibble. The old test read them as Start/Stop events, took the timestamp's low 32
+      /// bits as a word count and broke out of the WHOLE aggregate -- losing that event and
+      /// everything queued behind it. master:84808ab reports this biting in practice because
+      /// EnStatEvents puts one time/counter event per channel at the front of every aggregate
+      /// (not independently verified here -- our board reports EnStatEvents False at power-on,
+      /// see update_from_master.md section 3g. The defect itself needs no stat events: the
+      /// regression test drops ch48/52/63 with no stat events present at all).
+      /// Special events are top-level only (format_RAW.md: [63:60]=0x3 identifies an aggregate,
+      /// never a word inside one); ParseBlob() handles them there.
+      /// Regression test: DAQ:tests/check_raw_highch.cpp (gitignored -- on the bench, not in
+      /// a clone; same as master's own citation of tests/rawDecoderHighCh).  master:84808ab
 
       // Check bit 63: single-word event (EnDataReduction)?
       if( (w0 >> 63) & 0x1 ){
