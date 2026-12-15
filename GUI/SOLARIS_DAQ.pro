@@ -50,7 +50,8 @@ HEADERS += mainwindow.h \
            Histogram1D.h \
            Histogram2D.h \
            SingleSpectra.h \
-           Analyzer.h
+           Analyzer.h \
+           RateStore.h
 
 # Core sources (shared with broker)
 SOURCES += ../core/ClassDigitizer2Gen.cpp \
