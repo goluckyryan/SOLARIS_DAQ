@@ -188,6 +188,22 @@ class Digitizer2Gen {
     enum class StatEvents { On, TurnedOn, BlockedByRun, Failed };
     StatEvents EnsureStatEvents();
 
+    /// Pull every parameter's "setinrun" attribute off the board, once, at open. It is device-tree
+    /// metadata -- static for the session -- so it is NOT re-read per write. ~0.2 ms per parameter
+    /// because FELib answers attributes from its own local copy of the tree.
+    void ReadSetInRunFlags();
+    /// Can this parameter be written right now? True unless we are acquiring AND the board says it
+    /// is not settable in run. A dummy is never run-locked: it has no board to refuse it.
+    bool CanWriteNow(const Reg &para) const { return isDummy || !acqON.load(std::memory_order_relaxed)
+                                                || IsSetInRun(para); }
+    /// The flag lives on the board's table entry; the Reg a caller passes is usually a global
+    /// PHA::/PSD:: definition carrying only the name. So look it up by name, do not read the
+    /// argument's own copy. master:3168f7c.
+    bool IsSetInRun(const Reg &para) const;
+    /// Device-tree path -> the board's table entry, or null. This is what lets a PATH-only write
+    /// (the broker handler, the CLI) see setinrun and the answer type.
+    const Reg * RegForPath(const char * parameter) const;
+
     void StartACQ();
     void StopACQ();
     bool IsAcqOn() const {return acqON;}

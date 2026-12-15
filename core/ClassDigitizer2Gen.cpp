@@ -273,6 +273,30 @@ std::string Digitizer2Gen::ClampToRange(const char * parameter, std::string valu
 /// was sent -- with one function there was no way to pass the clamped value down. master:ab52d29.
 bool Digitizer2Gen::SendToBoard(const char * parameter, std::string value, bool verbose){
   if( !isConnected ) return false;
+
+  /// Refuse BEFORE touching the board when it cannot accept the write.
+  ///
+  /// This is the single funnel BOTH WriteValue overloads use, and that placement is the whole
+  /// point: the broker handler and the CLI pass a PATH and never reach the Reg overload, so a
+  /// guard put only in the Reg overload would protect standalone and leave this branch's PRIMARY
+  /// path unprotected. (My first attempt did exactly that.)
+  ///
+  /// The board refuses these writes anyway -- measured on VX2745 SN 32575 with ACQ running:
+  /// SelfTriggerWidth, EnergyFilterFlatTopT and ErrorFlagMask each failed; with ACQ stopped the
+  /// same writes were accepted. So this cannot break a write that used to work. What it buys is
+  /// the CAUSE, named, and the board is never poked with something that cannot land.
+  /// master:3168f7c.
+  ///
+  /// Unresolvable paths (a parameter no table holds) are ALLOWED: absence of metadata is not
+  /// evidence of a restriction, and refusing them would break writes that work today.
+  if( const Reg * reg = RegForPath(parameter) ){
+    if( !CanWriteNow(*reg) ){
+      printf("WriteRefused|%d|%-45s| cannot be changed while acquisition is running\n",
+             serialNumber, parameter);
+      lastWriteError = "cannot be changed while acquisition is running";
+      return false;
+    }
+  }
   if( verbose) printf(" %s|%d|%-45s|%s|\n", __func__, serialNumber, parameter, value.c_str());
 
   if( ModelName == "VX2730" && (strstr(parameter, "ChPreTriggerT") != nullptr
@@ -410,35 +434,52 @@ bool Digitizer2Gen::UnknowableMeansSame(const std::string & wrote, const std::st
 /// which takes whatever string the client sent. Resolves the path the way SetSettingValueFromPath
 /// does, then delegates. An unresolvable path is NOT a mismatch: fall back to an exact compare so
 /// a name this table does not know cannot fail a write that the board accepted.
-bool Digitizer2Gen::SameSettingForPath(const char * parameter, const std::string & wrote,
-                                       const std::string & back) const {
+/// Resolve a device-tree PATH (/par/X, /ch/N/par/X, /vga/N/par/X, ...) to the board's own table
+/// entry, or null when the path names something no table holds. The path overloads of WriteValue
+/// and the broker's handler only ever have a string, so this is what lets a path-based write see
+/// metadata that lives on a Reg (setinrun, answer type). Extracted so SameSettingForPath and the
+/// run-lock check can never disagree about which table a path means.
+const Reg * Digitizer2Gen::RegForPath(const char * parameter) const {
   const std::string path(parameter);
   const char * parName = strrchr(parameter, '/');
   const std::string name(parName ? parName + 1 : parameter);
 
   if( path.rfind("/par/", 0) == 0 ){
     int i = LookUp(boardMap, name);
-    if( i >= 0 && i < (int) boardSettings.size() ) return SameSetting(boardSettings[i], wrote, back);
-    return UnknowableMeansSame(wrote, back);
+    if( i >= 0 && i < (int) boardSettings.size() ) return &boardSettings[i];
+    return nullptr;
   }
   if( path.rfind("/ch/", 0) == 0 ){
     int i = LookUp(chMap, name);
-    if( i >= 0 && i < (int) chSettings[0].size() ) return SameSetting(chSettings[0][i], wrote, back);
-    return UnknowableMeansSame(wrote, back);
+    /// chSettings[] is 64 copies of ONE table (P17's point). setinrun belongs to the PARAMETER, not
+    /// the channel, so index 0 is the table -- named explicitly so the choice is visible, not
+    /// accidental. Every channel copy carries the same flag because ReadSetInRunFlags() fills them
+    /// from the same table.
+    if( i >= 0 && i < (int) chSettings[0].size() ) return &chSettings[0][i];
+    return nullptr;
   }
-  if( path.rfind("/vga/", 0) == 0 )  return SameSetting(VGASetting[0], wrote, back);
-  if( path.rfind("/group/", 0) == 0 )return SameSetting(InputDelay[0], wrote, back);
+  if( path.rfind("/vga/", 0) == 0 )   return &VGASetting[0];
+  if( path.rfind("/group/", 0) == 0 ) return &InputDelay[0];
   if( path.rfind("/lvds/", 0) == 0 ){
     int i = LookUp(LVDSMap, name);
-    if( i >= 0 && i < (int) LVDSSettings[0].size() )
-      return SameSetting(LVDSSettings[0][i], wrote, back);
+    if( i >= 0 && i < (int) LVDSSettings[0].size() ) return &LVDSSettings[0][i];
   }
-  return UnknowableMeansSame(wrote, back);
+  return nullptr;
+}
+
+bool Digitizer2Gen::SameSettingForPath(const char * parameter, const std::string & wrote,
+                                       const std::string & back) const {
+  const Reg * reg = RegForPath(parameter);
+  /// Unresolvable means there is no answer type to compare BY. That is NOT a mismatch --
+  /// UnknowableMeansSame is what stops a wildcard write reporting a failure that did not happen.
+  if( !reg ) return UnknowableMeansSame(wrote, back);
+  return SameSetting(*reg, wrote, back);
 }
 
 bool Digitizer2Gen::WriteValue(const Reg para, std::string value, int ch_index){
   lastWriteError.clear();
   const std::string fullPara = para.GetFullPara(ch_index, nChannels);
+
   /// Clamp ONCE, here, so the write, the read-back check and the cache all use one string.
   /// Clamping inside the path overload instead is what made the clamp invisible: it returned the
   /// clamped value to nobody. master:6b5b8d4 + ab52d29.
@@ -543,6 +584,62 @@ bool Digitizer2Gen::WriteValue(const Reg para, std::string value, int ch_index){
   }else{
     return false;
   }
+}
+
+bool Digitizer2Gen::IsSetInRun(const Reg &para) const {
+  switch( para.GetType() ){
+    case TYPE::CH : {
+      const int i = LookUp(chMap, para.GetPara());
+      /// chSettings[] is MaxNumberOfChannel COPIES of one table (P17's point). setinrun is a
+      /// property of the parameter, not of the channel, so index 0 is the table and reading it
+      /// from any channel would do -- 0 is named so the choice is visible, not accidental.
+      return i >= 0 && i < (int) chSettings[0].size() && chSettings[0][i].IsSetInRun();
+    }
+    case TYPE::DIG : {
+      const int i = LookUp(boardMap, para.GetPara());
+      return i >= 0 && i < (int) boardSettings.size() && boardSettings[i].IsSetInRun();
+    }
+    case TYPE::LVDS : {
+      const int i = LookUp(LVDSMap, para.GetPara());
+      return i >= 0 && i < (int) LVDSSettings[0].size() && LVDSSettings[0][i].IsSetInRun();
+    }
+    case TYPE::VGA   : return VGASetting[0].IsSetInRun();
+    case TYPE::GROUP : return InputDelay[0].IsSetInRun();
+  }
+  return false;
+}
+
+void Digitizer2Gen::ReadSetInRunFlags(){
+  if( !isConnected ) return;
+  int yes = 0, no = 0, absent = 0;
+  auto readFlag = [&](Reg & reg, int index){
+    const std::string path = reg.GetFullPara(index, nChannels) + "/setinrun";
+    /// CAEN_FELib_GetValue DIRECTLY, deliberately not ReadRaw(): ReadRaw prints "read fail" plus a
+    /// full ErrorMsg line on every non-success, and a missing setinrun attribute is EXPECTED -- the
+    /// board simply has no such subnode on read-only parameters. Routing this through ReadRaw put
+    /// ~114 error lines in the log on every board open and made a normal condition look like a
+    /// fault. An expected absence is not an error, so it must not be logged as one; the counts in
+    /// the summary line below are the reporting.
+    ///
+    /// (ReadRaw was also wrong for a second reason: it applies the VX2730 tick scaling to a few
+    /// named parameters. Harmless for a boolean attribute, but another reason not to borrow it.)
+    char value[32] = {0};
+    const int ret = CAEN_FELib_GetValue(handle, path.c_str(), value);
+    if( ret != CAEN_FELib_Success ){ absent++; reg.SetSetInRun(false); return; }
+    const bool sir = (std::string(value) == "true");
+    reg.SetSetInRun(sir);
+    if( sir ) yes++; else no++;
+  };
+  for( auto & reg : boardSettings ) readFlag(reg, -1);
+  for( auto & reg : chSettings[0] ) readFlag(reg, 0);
+  for( int i = 0; i < 4; i++ ){
+    readFlag(VGASetting[i], i);
+    for( auto & reg : LVDSSettings[i] ) readFlag(reg, i);
+  }
+  for( int i = 0; i < MaxNumberOfGroup; i++ ) readFlag(InputDelay[i], i);
+  printf("Digitizer2Gen::%s | SN %d | setinrun: %d settable in run, %d not, %d with no such "
+         "attribute (treated as not settable -- measured correct for the two that have none)\n",
+         __func__, serialNumber, yes, no, absent);
 }
 
 void Digitizer2Gen::SendCommand(const char * parameter){
@@ -651,6 +748,8 @@ int Digitizer2Gen::OpenDigitizer(const char * url){
 
   AdjustParameterRanges();
   ReadAllSettings();
+  /// Once per open, not per write: setinrun is static device-tree metadata.
+  ReadSetInRunFlags();
   //------ set default setting file name
   settingFileName = "settings_"+ std::to_string(serialNumber) + ".dat";
 

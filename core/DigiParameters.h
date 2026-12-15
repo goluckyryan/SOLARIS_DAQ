@@ -20,6 +20,14 @@ class Reg {
     RW readWrite; // true for read/write, false for read-only
     bool isCmd;
     ANSTYPE ansType;
+    /// Whether the board accepts this parameter WHILE ACQUIRING. Read from the board's own
+    /// "setinrun" attribute when the digitizer is opened (Digitizer2Gen::ReadSetInRunFlags), so it
+    /// is only meaningful on a board's table -- NOT on the global PHA::/PSD:: definitions, which
+    /// carry only name and type. Default false (not settable in run): the two parameters with no
+    /// setinrun subnode at all (ErrorFlagMask, ErrorFlagDataMask) were measured on VX2745 SN 32575
+    /// to be REFUSED during a run and accepted with ACQ stopped, so false is the honest default
+    /// rather than a guess. A read-only parameter never gets consulted anyway.
+    bool setInRun = false;
     std::string answerUnit;
     std::vector<std::pair<std::string, std::string>> answer;
     
@@ -56,6 +64,8 @@ class Reg {
     RW          ReadWrite() const {return readWrite;}
     TYPE        GetType() const {return type;}
     ANSTYPE     GetAnswerType() const {return ansType;}
+    bool        IsSetInRun() const {return setInRun;}
+    void        SetSetInRun(bool yes) {setInRun = yes;}
     std::string GetUnit() const {return answerUnit;}
     std::vector<std::pair<std::string,std::string>> GetAnswers() const {return answer;}
     void SetAnswers(std::vector<std::pair<std::string,std::string>> ans) { answer = ans; }
