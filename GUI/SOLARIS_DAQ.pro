@@ -51,7 +51,8 @@ HEADERS += mainwindow.h \
            Histogram2D.h \
            SingleSpectra.h \
            Analyzer.h \
-           RateStore.h
+           RateStore.h \
+           RebinDialog.h
 
 # Core sources (shared with broker)
 SOURCES += ../core/ClassDigitizer2Gen.cpp \

@@ -3,6 +3,7 @@
 
 #include "qcustomplot.h"
 #include "macro.h"
+#include "RebinDialog.h"
 #include <QFileDialog>
 #include <QDir>
 #include <limits>
@@ -29,15 +30,13 @@ public:
               QWidget * parent = nullptr,
               QString defaultPath = QDir::homePath());
 
-  void SetXTitle(QString xTitle) { xAxis->setLabel(xTitle);}
-  void SetYTitle(QString yTitle) { yAxis->setLabel(yTitle);}
   void Rebin(int xbin, double xmin, double xmax, int ybin, double ymin, double ymax);
-  void RebinY(int ybin, double ymin, double ymax);
 
   void SetChannelMap(bool onOff, int tickStep = 1) { isChannelMap = onOff; this->tickStep = tickStep;}
 
   void UpdatePlot(){ colorMap->rescaleDataRange(true); replot(); }
   void Clear(); // Clear Data and histrogram
+  void ResetGrid(); // every cell NaN, current geometry
 
   void Fill(double x, double y);
 
@@ -72,10 +71,23 @@ public:
   void DrawCut();
   void ClearAllCuts();
 
-  QList<QPolygonF> GetCutList() const{return cutList;} // this list may contain empty element
-  QList<int> GetCutEntryList() const{ return cutEntryList;}
-  QList<QString> GetCutNameList() const { return cutNameList;}
-  void PrintCutEntry() const;
+  /// One cut. This used to be five index-aligned QLists plus three loose scalars, which the
+  /// delete path had to keep in step by hand and which the three accessors below handed out
+  /// separately, leaving every caller to re-correlate them by index.
+  ///
+  /// A deleted cut is tombstoned, not erased: the remaining entries' indices must not move,
+  /// because the delete menu carries them in QAction::setData and the QCustomPlot item and
+  /// plottable indices are renumbered relative to it. An empty poly is what marks one.
+  struct Cut {
+    QPolygonF poly;            ///< empty once deleted
+    QString   name;
+    int       entries     = 0; ///< hits inside the polygon; -1 once deleted
+    int       id          = -1;///< only ever increasing, picks the colour out of colorCycle
+    int       textID      = -1;///< index into this plot's QCPAbstractItem list
+    int       plottableID = -1;///< index into this plot's plottable list
+  };
+
+  const QList<Cut> & GetCuts() const { return cutList; } // may contain deleted (empty-poly) entries
 
   double GetXNBin() const {return xBin;}
   double GetXMin()  const {return xMin;}
@@ -86,6 +98,13 @@ public:
 
   void SaveCuts(QString cutFileName);
   void LoadCuts(QString cutFileName);
+
+  /// Enter "create a cut" mode: click adds vertices, double-click closes and commits.
+  /// Carries the tempCutID/numCut bookkeeping the vertex color (and the delete menu's
+  /// colorCycle lookup) rely on -- a cut left at id -1 indexes colorCycle negatively.
+  /// Public so tests can drive the exact flow of the "Create a Cut" action, which calls this.
+  void BeginCreateCut(){ tempCut.clear(); tempCutID ++; isDrawCut = true; numCut ++; }
+
 
 signals:
   /// Same contract as the Histogram1D pair. Rebin() reaches QCPColorMapData::setSize(), which does
@@ -116,24 +135,152 @@ private:
   QPolygonF tempCut;
   int tempCutID; // only incresing;
   int numCut;
-  QList<QPolygonF> cutList;
-  QList<QString> cutNameList; // name of the cut
-  QList<int> cutEntryList;   // number of entry inside the cut.
-  QList<int> cutIDList;      // ID of the cut
-  QList<int> cutTextIDList;  // 
-  QList<int> plottableIDList; 
+  QList<Cut> cutList;
+  /// Turn tempCut into a committed Cut: draw its curve, place its label, append it. The three
+  /// call sites (finishing a cut by double-click, and the two end-of-polygon branches in
+  /// LoadCuts) were byte-for-byte copies of each other, except that one of them was missing the
+  /// empty-polygon guard.
+  void CommitCut(const QString & name);
   bool isDrawCut;
   int lastPlottableID;
 
   QCPItemLine * line;
-  double oldMouseX = 0.0, oldMouseY = 0.0;
 
   bool isBusy;
+  bool redrawOnShow = false;   ///< cleared while hidden; draw on the next show (see Clear)
 
   void rightMouseClickMenu(QMouseEvent * event);
   void rightMouseClickRebin();
 
   QString settingPath;
+
+  //^==================== vertex drag
+  //^ Committed cuts are closed polygons whose outline is one QCPCurve; the vertices are drawn
+  //^ as scatter dots (see DrawCut). Pressing on a dot grabs that VERTEX instead of starting a
+  //^ zoom rect -- handled in the mouse overrides below, which swallow the event so QCustomPlot
+  //^ never starts its rubber band (signals fire after the internal handling, so an override is
+  //^ the only interception point -- same lesson as the Histogram1D gates).
+  //^
+  //^ cut.poly stays the source of truth: the curve data is rebuilt from it on every move, and
+  //^ "Save Cut(s)" writes it, so a dragged cut persists and recounts with no extra bookkeeping.
+  int dragCut  = -1;
+  int dragVert = -1;
+  bool hoverVertex = false;
+
+  /// Number of GRABABLE vertices of a committed cut: a closed polygon repeats the first point,
+  /// and grabbing that duplicate would break the closing edge -- skip it.
+  int GrabbableVertices(const Cut & c) const{
+    int n = c.poly.size();
+    if( n > 1 && c.poly.first() == c.poly.last() ) n--;
+    return n;
+  }
+
+  bool NearestVertex(const QPoint & pos, int & ci, int & vi) const{
+    double best = 7.0;   // px radius
+    bool found = false;
+    for( int i = 0; i < cutList.size(); i++ ){
+      if( cutList[i].poly.isEmpty() ) continue;   // tombstone
+      const int nv = GrabbableVertices(cutList[i]);
+      for( int v = 0; v < nv; v++ ){
+        const QPointF px( xAxis->coordToPixel(cutList[i].poly[v].x()),
+                          yAxis->coordToPixel(cutList[i].poly[v].y()) );
+        const double d = QLineF(px, QPointF(pos)).length();
+        if( d < best ){ best = d; ci = i; vi = v; found = true; }
+      }
+    }
+    return found;
+  }
+
+  QString VertexTip(int ci, int vi) const{
+    const QPointF p = cutList[ci].poly[vi];
+    int ix, iy;
+    colorMap->data()->coordToCell(p.x(), p.y(), &ix, &iy);
+    return QString("%1 vertex %2\nX: %3  Y: %4\ncell (%5, %6)")
+           .arg(cutList[ci].name).arg(vi)
+           .arg(p.x(), 0, 'g', 6).arg(p.y(), 0, 'g', 6).arg(ix).arg(iy);
+  }
+
+  void RefreshCutCurve(int ci){
+    QCPCurve * c = qobject_cast<QCPCurve *>( plottable(cutList[ci].plottableID) );
+    if( !c ) return;   // index bookkeeping gone wrong: leave the cut visible, just unrefreshable
+    QVector<QCPCurveData> d;
+    for( const QPointF & pt : cutList[ci].poly ) d.append( QCPCurveData(d.size(), pt.x(), pt.y()) );
+    c->data()->set(d, false);
+  }
+
+public:
+  /// cells-inside-polygon sum from the widget's own color map -- the online path (SetCellContents)
+  /// never touched cut.entries (only the legacy offline Fill() looped it), so a dragged cut must
+  /// be recounted from the drawn cells or its number would freeze at creation time. Public: a
+  /// caller that republishes the map AFTER the release (the headless harness) may recount again.
+  void RecountCut(int ci){
+    Cut & c = cutList[ci];
+    if( c.poly.isEmpty() ) return;
+    const int nx = colorMap->data()->keySize();
+    const int ny = colorMap->data()->valueSize();
+    double s = 0;
+    for( int ix = 0; ix < nx; ix++ ){
+      for( int iy = 0; iy < ny; iy++ ){
+        const double v = colorMap->data()->cell(ix, iy);
+        if( std::isnan(v) || v <= 0. ) continue;
+        double x, y; colorMap->data()->cellToCoord(ix, iy, &x, &y);
+        if( c.poly.containsPoint(QPointF(x, y), Qt::OddEvenFill) ) s += v;
+      }
+    }
+    c.entries = (int)s;
+  }
+
+protected:
+  void showEvent(QShowEvent * e) override {
+    QCustomPlot::showEvent(e);
+    if( redrawOnShow ){ redrawOnShow = false; UpdatePlot(); }
+  }
+  void mousePressEvent(QMouseEvent * event) override{
+    if( event->button() == Qt::LeftButton && !usingMenu && !isDrawCut ){
+      int ci = -1, vi = -1;
+      if( NearestVertex(event->pos(), ci, vi) ){
+        dragCut = ci; dragVert = vi;
+        setSelectionRectMode(QCP::SelectionRectMode::srmNone);
+        return;   // swallowed: no zoom rect starts
+      }
+    }
+    QCustomPlot::mousePressEvent(event);
+  }
+  void mouseMoveEvent(QMouseEvent * event) override{
+    if( dragCut >= 0 ){
+      Cut & c = cutList[dragCut];
+      const QPointF np( xAxis->pixelToCoord(event->pos().x()),
+                        yAxis->pixelToCoord(event->pos().y()) );
+      /// A closed polygon carries its first vertex a second time at the end. Dragging
+      /// vertex 0 must move the duplicate too, or the closing edge tears off.
+      const bool welded = c.poly.size() > 1 && c.poly.first() == c.poly.last();
+      c.poly[dragVert] = np;
+      if( welded && dragVert == 0 ) c.poly.last() = np;
+      RefreshCutCurve(dragCut);
+      QToolTip::showText( event->globalPosition().toPoint(), VertexTip(dragCut, dragVert), this );
+      replot();
+      return;
+    }
+    QCustomPlot::mouseMoveEvent(event);   // existing X/Y/Z tooltip etc. fire as before
+
+    /// approaching a vertex: cross cursor + that vertex's tip, applied AFTER the base so it
+    /// wins over the generic cell tooltip
+    int ci = -1, vi = -1;
+    const bool on = NearestVertex(event->pos(), ci, vi);
+    if( on != hoverVertex ){ setCursor(on ? Qt::CrossCursor : Qt::ArrowCursor); hoverVertex = on; }
+    if( on ) QToolTip::showText( event->globalPosition().toPoint(), VertexTip(ci, vi), this );
+  }
+  void mouseReleaseEvent(QMouseEvent * event) override{
+    if( dragCut >= 0 ){
+      RecountCut(dragCut);
+      dragCut = -1; dragVert = -1;
+      QToolTip::hideText();
+      setSelectionRectMode(QCP::SelectionRectMode::srmNone);
+      replot();
+      return;   // swallow: no zoom from the drag's sliver rect
+    }
+    QCustomPlot::mouseReleaseEvent(event);
+  }
 
 };
 
@@ -211,7 +358,6 @@ inline Histogram2D::Histogram2D(QString title, QString xLabel, QString yLabel, i
   }
 
   cutList.clear();
-  cutEntryList.clear();
 
   rescaleAxes();
 
@@ -254,13 +400,13 @@ inline Histogram2D::Histogram2D(QString title, QString xLabel, QString yLabel, i
 
     if (event->button() == Qt::LeftButton && isDrawCut){
 
-      oldMouseX = xAxis->pixelToCoord(event->pos().x());
-      oldMouseY = yAxis->pixelToCoord(event->pos().y());
+      const double x = xAxis->pixelToCoord(event->pos().x());
+      const double y = yAxis->pixelToCoord(event->pos().y());
 
-      tempCut.push_back(QPointF(oldMouseX,oldMouseY));
+      tempCut.push_back(QPointF(x, y));
 
-      line->start->setCoords(oldMouseX, oldMouseY);
-      line->end->setCoords(oldMouseX, oldMouseY);
+      line->start->setCoords(x, y);
+      line->end->setCoords(x, y);
       line->setVisible(true);
 
       DrawCut();
@@ -270,43 +416,24 @@ inline Histogram2D::Histogram2D(QString title, QString xLabel, QString yLabel, i
     if (event->button() == Qt::RightButton) rightMouseClickMenu(event);
   });
 
-  //connect( this, &QCustomPlot::mouseDoubleClick, this, [=](QMouseEvent *event){
   connect( this, &QCustomPlot::mouseDoubleClick, this, [=](){
     if( isDrawCut) {
-      tempCut.push_back(tempCut[0]);
-      DrawCut();
       isDrawCut = false;
       line->setVisible(false);
-
-      plottableIDList.push_back(plottableCount() -1 );
-
-      cutNameList.push_back("Cut-" + QString::number(cutList.count()));
-      cutEntryList.push_back(0);
-
-      QCPItemText * text = new QCPItemText(this);
-      text->setText(cutNameList.last());
-      text->position->setCoords(tempCut[0].rx(), tempCut[0].ry());
-      int colorID = tempCutID% colorCycle.count();
-      text->setColor(colorCycle[colorID].first);
-      cutTextIDList.push_back(itemCount() - 1);
-
+      /// Nothing clicked yet, so there is no first vertex to close the polygon on -- tempCut[0]
+      /// on an empty polygon is out of bounds. The mouseMove handler above already knows
+      /// isDrawCut can be true with tempCut empty.
+      if( !tempCut.isEmpty() ){
+        tempCut.push_back(tempCut[0]);
+        CommitCut("Cut-" + QString::number(cutList.count()));
+      }
       replot();
-
-      cutList.push_back(tempCut);
-      cutIDList.push_back(tempCutID);
-
-      // qDebug() << "----------- end of create cut";
-      // qDebug() << "      cutIDList " << cutIDList ;
-      // qDebug() << "plottableIDList " << plottableIDList << ", " << plottableCount();
-      // qDebug() << "  cutTextIDList "  << cutTextIDList << ", " << itemCount();
-
     }
   });
-
-  connect(this, &QCustomPlot::mouseRelease, this, [=](){
-
-  });
 }
+
+inline QColor cycleColor(int id, int count){ return colorCycle[((id % count)+count)%count].first; }
+inline QString cycleColorName(int id, int count){ return colorCycle[((id % count)+count)%count].second; }
 
 inline bool Histogram2D::CoordToCell(const CellGeom & g, double x, double y, int * ix, int * iy){
 
@@ -330,13 +457,14 @@ inline void Histogram2D::SetCellContents(const uint32_t * z, int nx, int ny, uns
 
   if( isBusy || z == nullptr ) return;
 
-  /// xBin/yBin include the two guard bins Rebin() adds, so only the inner cells are ours.
-  if( nx > xBin ) nx = xBin;
-  if( ny > yBin ) ny = yBin;
+  /// The counts must have this widget's cell grid (callers size them from GetCellGeom()). Right
+  /// after a rebin they can still have the old one until the owner resizes them; drawing them
+  /// against the new grid would scramble the map (ny is the stride), so skip that frame.
+  if( nx != xBin || ny != yBin ) return;
 
   for( int ix = 0; ix < xBin; ix++ ){
     for( int iy = 0; iy < yBin; iy++ ){
-      const uint32_t c = ( ix < nx && iy < ny ) ? z[ix*ny + iy] : 0u;
+      const uint32_t c = z[ix*ny + iy];
       colorMap->data()->setCell(ix, iy, c ? (double) c : std::numeric_limits<double>::quiet_NaN());
     }
   }
@@ -373,9 +501,9 @@ inline void Histogram2D::Fill(double x, double y){
       colorMap->data()->setCell(xIndex, yIndex, value + 1);
     }
 
-    for( int i = 0; i < cutList.count(); i++){
-      if( cutList[i].isEmpty() ) continue;
-      if( cutList[i].containsPoint(QPointF(x,y), Qt::OddEvenFill) ) cutEntryList[i] ++;
+    for( Cut & cut : cutList ){
+      if( cut.poly.isEmpty() ) continue;
+      if( cut.poly.containsPoint(QPointF(x,y), Qt::OddEvenFill) ) cut.entries ++;
     }
   }
 }
@@ -392,15 +520,7 @@ inline  void Histogram2D::Rebin(int xbin, double xmin, double xmax, int ybin, do
   if( xBin > 1002) xBin = 1002;
   if( yBin > 1002) yBin = 1002;
 
-  colorMap->data()->clear();
-  colorMap->data()->setSize(xBin, yBin);
-  colorMap->data()->setRange(QCPRange(xMin, xMax), QCPRange(yMin, yMax));
-
-  for( int i = 0; i < xBin; i++){
-    for( int j = 0; j < yBin; j++){
-      colorMap->data()->setCell(i, j, NAN);
-    }
-  }
+  ResetGrid();
 
   if( isChannelMap ){
     QCPAxis * xAxis = colorMap->keyAxis();
@@ -420,10 +540,6 @@ inline  void Histogram2D::Rebin(int xbin, double xmin, double xmax, int ybin, do
 
 }
 
-inline  void Histogram2D::RebinY(int ybin, double ymin, double ymax){
-  Rebin(xBin-2, xMin, xMax, ybin, ymin, ymax);
-}
-
 inline void Histogram2D::Clear(){
   DebugPrint("%s", "Histogram2D");
   for( int i = 0; i < 3; i ++){
@@ -432,6 +548,17 @@ inline void Histogram2D::Clear(){
       txt[i][j]->setText("0");
     }
   }
+  ResetGrid();
+
+  /// A hidden plot (an unmounted pane) is redrawn when shown instead: "Clear All Hist." clears
+  /// every board's plot, and replotting the hidden ones is nearly all of its cost.
+  if( isVisible() ) UpdatePlot(); else redrawOnShow = true;
+}
+
+/// Empty grid of the current geometry: every cell NaN (drawn transparent). Cell by cell on purpose:
+/// this QCustomPlot's QCPColorMapData::fill(z) is a memset of the double truncated to one byte,
+/// which is only right for z = 0.
+inline void Histogram2D::ResetGrid(){
   colorMap->data()->clear();
   colorMap->data()->setSize(xBin, yBin);
   colorMap->data()->setRange(QCPRange(xMin, xMax), QCPRange(yMin, yMax));
@@ -440,8 +567,6 @@ inline void Histogram2D::Clear(){
       colorMap->data()->setCell(i, j, NAN);
     }
   }
-
-  UpdatePlot();
 }
 
 
@@ -450,29 +575,35 @@ inline void Histogram2D::ClearAllCuts(){
   numCut = 0;
   tempCutID = -1;
   lastPlottableID = -1;
-  cutList.clear();
-  cutIDList.clear();
-  for( int i = cutTextIDList.count() - 1; i >= 0 ; i--){
-    if( cutTextIDList[i] < 0 ) continue;
-    removeItem(cutTextIDList[i]);
-    removePlottable(plottableIDList[i]);
+  /// Back to front: removeItem/removePlottable renumber everything after the one removed.
+  for( int i = cutList.count() - 1; i >= 0 ; i--){
+    if( cutList[i].textID < 0 ) continue;
+    removeItem(cutList[i].textID);
+    removePlottable(cutList[i].plottableID);
   }
+  cutList.clear();
   replot();
-
-  cutTextIDList.clear();
-  plottableIDList.clear();
-  cutNameList.clear();
-  cutEntryList.clear();
 }
 
-inline void Histogram2D::PrintCutEntry() const{
-  DebugPrint("%s", "Histogram2D");
-  if( numCut == 0 ) return;
-  printf("=============== There are %d cuts. (%lld, %lld)\n", numCut, cutList.count(), cutEntryList.count());
-  for( int i = 0; i < cutList.count(); i++){
-    if( cutList[i].isEmpty() ) continue;
-    printf("%10s | %d \n", cutNameList[i].toStdString().c_str(), cutEntryList[i]);  
-  }
+inline void Histogram2D::CommitCut(const QString & name){
+  if( tempCut.isEmpty() ) return;
+
+  DrawCut();
+
+  Cut cut;
+  cut.poly        = tempCut;
+  cut.name        = name;
+  cut.entries     = 0;
+  cut.id          = tempCutID;
+  cut.plottableID = plottableCount() - 1;
+
+  QCPItemText * text = new QCPItemText(this);
+  text->setText(name);
+  text->position->setCoords(tempCut[0].rx(), tempCut[0].ry());
+  text->setColor( cycleColor(tempCutID, colorCycle.count()) );
+  cut.textID = itemCount() - 1;
+
+  cutList.push_back(cut);
 }
 
 inline void Histogram2D::DrawCut(){
@@ -487,10 +618,13 @@ inline void Histogram2D::DrawCut(){
       QCPCurve *polygon = new QCPCurve(xAxis, yAxis);
       lastPlottableID = plottableCount() - 1;
 
-      int colorID = tempCutID% colorCycle.count();
-      QPen pen(colorCycle[colorID].first);
+      const QColor col = cycleColor(tempCutID, colorCycle.count());
+      QPen pen(col);
       pen.setWidth(1);
       polygon->setPen(pen);
+      /// vertices as filled dots: the grab handles for vertex dragging (see the drag methods),
+      /// drawn BY the curve itself so they track zoom/pan with no glue code.
+      polygon->setScatterStyle( QCPScatterStyle(QCPScatterStyle::ssCircle, col, 6.0) );
 
       QVector<QCPCurveData> dataPoints;
       for (const QPointF& point : tempCut) {
@@ -504,37 +638,44 @@ inline void Histogram2D::DrawCut(){
 }
 
 inline void Histogram2D::rightMouseClickMenu(QMouseEvent * event){
-  DebugPrint("%s", "Histogram2D");
+  DebugPrint("%s", "SingleHistograms");
   usingMenu = true;
   setSelectionRectMode(QCP::SelectionRectMode::srmNone);
 
-  QMenu *menu = new QMenu(this);
-  menu->setAttribute(Qt::WA_DeleteOnClose);
+  /// On the stack, alive until THIS function returns. The old heap menu carried
+  /// WA_DeleteOnClose: exec() closed and destroyed it plus its actions, the nested
+  /// QFileDialog loop below then processed those deferred deletes, and the final
+  /// `selectedAction->text()` dereference read freed memory -- the Load-Cut-then-
+  /// Cancel crash. (Create/Save branches only compared the dangling pointer, which
+  /// is why only the cancel path reliably died.) Histogram1D's menu was always stack.
+  QMenu menu(this);
 
-  QAction * a1 = menu->addAction("UnZoom");
-  QAction * a6 = menu->addAction("Set/UnSet Log-Z");
-  QAction * a2 = menu->addAction("Clear hist.");
-  QAction * a3 = menu->addAction("Toggle Stat.");
-  QAction * a4 = menu->addAction("Rebin (clear histogram)");
-  QAction * a8 = menu->addAction("Load Cut(s)");
-  QAction * a5 = menu->addAction("Create a Cut");
+  QAction * a1 = menu.addAction("UnZoom");
+  QAction * a6 = menu.addAction("Set/UnSet Log-Z");
+  QAction * a2 = menu.addAction("Clear hist.");
+  QAction * a3 = menu.addAction("Toggle Stat.");
+  QAction * a4 = menu.addAction("Rebin (clear histogram)");
+  QAction * a8 = menu.addAction("Load Cut(s)");
+  QAction * a5 = menu.addAction("Create a Cut");
   
   QAction * b0 = nullptr;
   QAction * b1 = nullptr;
   QAction * b2 = nullptr;
   if( numCut > 0 ) {
-    menu->addSeparator();
-    b0 = menu->addAction("Save Cut(s)");
-    b2 = menu->addAction("Add/Edit names to Cuts");
-    b1 = menu->addAction("Clear all Cuts");
+    menu.addSeparator();
+    b0 = menu.addAction("Save Cut(s)");
+    b2 = menu.addAction("Add/Edit names to Cuts");
+    b1 = menu.addAction("Clear all Cuts");
   }
   for( int i = 0; i < cutList.size(); i++){
-    if( cutList[i].isEmpty()) continue;
-    QString haha = "";
-    menu->addAction("Delete " + cutNameList[i] + " ["+ colorCycle[cutIDList[i]%colorCycle.count()].second+"]");
+    if( cutList[i].poly.isEmpty()) continue;
+    QAction * delAction = menu.addAction("Delete " + cutList[i].name + " ["+ cycleColorName(cutList[i].id, colorCycle.count())+"]");
+    /// Carry the index on the action. Recovering it by parsing the label back out only ever
+    /// worked for the auto-generated "Cut-N" names, and a renamed cut deleted the wrong one.
+    delAction->setData(i);
   }
 
-  QAction *selectedAction = menu->exec(event->globalPosition().toPoint());
+  QAction *selectedAction = menu.exec(event->globalPosition().toPoint());
 
   // qDebug() << "=======================";
   // qDebug() << selectedAction;
@@ -572,10 +713,7 @@ inline void Histogram2D::rightMouseClickMenu(QMouseEvent * event){
   }
 
   if( selectedAction == a5 ){
-    tempCut.clear();
-    tempCutID ++;
-    isDrawCut= true;
-    numCut ++;
+    BeginCreateCut();
   }
 
   if( selectedAction == a6){
@@ -620,18 +758,18 @@ inline void Histogram2D::rightMouseClickMenu(QMouseEvent * event){
 
     QFormLayout layout(&dialog);
 
-    for(int i = 0; i < cutTextIDList.count(); i++){
-      if( cutTextIDList[i] < 0 ) continue;
+    for(int i = 0; i < cutList.count(); i++){
+      if( cutList[i].textID < 0 ) continue;
       QLineEdit * le = new QLineEdit(&dialog);
       layout.addRow(colorCycle[i%colorCycle.count()].second, le);
-      le->setText( cutNameList[i] );
+      le->setText( cutList[i].name );
       connect(le, &QLineEdit::textChanged, this, [=](){
         le->setStyleSheet("color : blue;");
       });
       connect(le, &QLineEdit::returnPressed, this, [=](){
         le->setStyleSheet("");
-        cutNameList[i] = le->text();
-        ((QCPItemText *) this->item(cutTextIDList[i]))->setText(le->text());
+        cutList[i].name = le->text();
+        ((QCPItemText *) this->item(cutList[i].textID))->setText(le->text());
         replot();
       });
     }
@@ -640,37 +778,38 @@ inline void Histogram2D::rightMouseClickMenu(QMouseEvent * event){
 
   if( selectedAction && numCut > 0 && selectedAction->text().contains("Delete ") ){
 
-    QString haha = selectedAction->text();
-    int index1 = haha.indexOf("-");
-    int index2 = haha.indexOf("[");
-    int cutID = haha.mid(index1+1, index2-index1-1).remove(' ').toInt();
-    
-    removeItem(cutTextIDList[cutID]);
-    removePlottable(plottableIDList[cutID]);
+    /// The index rides on the action, see where the menu is built. It used to be recovered by
+    /// parsing the label -- which only ever worked for the auto-generated "Cut-N" names, and
+    /// silently deleted cut 0 for anything else.
+    bool isCutID = false;
+    const int cutID = selectedAction->data().toInt(&isCutID);
+    if( !isCutID || cutID < 0 || cutID >= cutList.count() ){
+      usingMenu = false;
+      return;
+    }
+
+    if( cutList[cutID].textID >= 0 )      removeItem(cutList[cutID].textID);
+    if( cutList[cutID].plottableID >= 0 ) removePlottable(cutList[cutID].plottableID);
     replot();
 
     numCut --;
-    cutList[cutID].clear();
-    cutIDList[cutID] = -1;
-    cutTextIDList[cutID] = -1;
-    plottableIDList[cutID] = -1;
-    cutNameList[cutID] = "";
-    cutEntryList[cutID] = -1;
+    /// Tombstone, do not erase -- the surviving cuts keep their indices, which is what the
+    /// delete actions' setData values and the shift below both refer to.
+    cutList[cutID] = Cut();
+    cutList[cutID].entries = -1;
 
-    for( int i = cutID + 1; i < cutTextIDList.count() ; i++){
-        cutTextIDList[i] --;
-        plottableIDList[i] --;
+    /// Everything after the removed item has shifted down by one in QCustomPlot's own lists.
+    /// Skip the tombstones: they have nothing left to renumber, and the old code walked them
+    /// down past -1 on every subsequent delete.
+    for( int i = cutID + 1; i < cutList.count() ; i++){
+      if( cutList[i].textID >= 0 )      cutList[i].textID --;
+      if( cutList[i].plottableID >= 0 ) cutList[i].plottableID --;
     }
 
     if( numCut == 0 ){
       tempCutID = -1;
       lastPlottableID = -1;
       cutList.clear();
-      cutIDList.clear();
-      cutTextIDList.clear();
-      plottableIDList.clear();
-      cutNameList.clear();
-      cutEntryList.clear();
     }
   }
 
@@ -682,100 +821,15 @@ inline void Histogram2D::rightMouseClickMenu(QMouseEvent * event){
 
 inline void Histogram2D::rightMouseClickRebin(){
   DebugPrint("%s", "Histogram2D");
-  QDialog dialog(this);
-  dialog.setWindowTitle("Rebin histogram");
-
-  QFormLayout layout(&dialog);
-
-  QLabel * info = new QLabel(&dialog);
-  info->setStyleSheet("color:red;");
-  info->setText("This will also clear histogram!!");
-  layout.addRow(info);
-
-  QStringList nameListX = {"Num. x-Bin", "x-Min", "x-Max"};
-  QLineEdit* lineEditX[3];
-  for (int i = 0; i < 3; ++i) {
-      lineEditX[i] = new QLineEdit(&dialog);
-      layout.addRow(nameListX[i] + " : ", lineEditX[i]);
-  }
-  lineEditX[0]->setText(QString::number(xBin-2));
-  lineEditX[1]->setText(QString::number(xMin));
-  lineEditX[2]->setText(QString::number(xMax));
-
-  QStringList nameListY = {"Num. y-Bin", "y-Min", "y-Max"};
-  QLineEdit* lineEditY[3];
-  for (int i = 0; i < 3; ++i) {
-      lineEditY[i] = new QLineEdit(&dialog);
-      layout.addRow(nameListY[i] + " : ", lineEditY[i]);
-  }
-  lineEditY[0]->setText(QString::number(yBin-2));
-  lineEditY[1]->setText(QString::number(yMin));
-  lineEditY[2]->setText(QString::number(yMax));
-
-  QLabel * msg = new QLabel(&dialog);
-  msg->setStyleSheet("color:red;");
-  layout.addRow(msg);
-
-  QDialogButtonBox buttonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, Qt::Horizontal, &dialog);
-  layout.addRow(&buttonBox);
-
-  double number[3][2];
-
-  QObject::connect(&buttonBox, &QDialogButtonBox::accepted, [&]() {
-      int OKcount = 0;
-      bool conversionOk = true;
-      for( int i = 0; i < 3; i++ ){
-        number[i][0] = lineEditX[i]->text().toDouble(&conversionOk);
-        if( conversionOk ){
-          OKcount++;
-        }else{
-          msg->setText(nameListX[i] + " is invalid.");
-          return;
-        }
-      }
-      for( int i = 0; i < 3; i++ ){
-        number[i][1] = lineEditY[i]->text().toDouble(&conversionOk);
-        if( conversionOk ){
-          OKcount++;
-        }else{
-          msg->setText(nameListY[i] + " is invalid.");
-          return;
-        }
-      }
-
-      if( OKcount == 6 ) {
-        if( number[0][0] <= 0 ) {
-          msg->setText( nameListX[0] + " is zero or negative" );
-          return;
-        }
-        if( number[0][1] <= 0 ) {
-          msg->setText( nameListY[0] + " is zero or negative" );
-          return;
-        }
-
-        if( number[2][0] > number[1][0] && number[2][1] > number[1][1]  ) {
-          dialog.accept();
-        }else{
-          if( number[2][0] > number[1][0] ){
-            msg->setText(nameListX[2] + " is smaller than " + nameListX[1]);
-          }
-          if( number[2][1] > number[1][1] ){
-            msg->setText(nameListY[2] + " is smaller than " + nameListY[1]);
-          }
-        }
-      }
-  });
-
-  QObject::connect(&buttonBox, &QDialogButtonBox::rejected, [&]() { dialog.reject();});
-
-  if( dialog.exec() == QDialog::Accepted ){
-    emit AboutToRebin();
-    isBusy = true;
-    Rebin((int)number[0][0], number[1][0], number[2][0], (int)number[0][1], number[1][1], number[2][1]);
-    isBusy = false;
-    emit ReBinned();
-  }
-
+  /// xBin/yBin include the two guard bins Rebin() adds, so the user sees and types the inner count.
+  std::vector<RebinAxis> ax = { {"Num. x-Bin", "x-Min", "x-Max", xBin - 2, xMin, xMax},
+                                {"Num. y-Bin", "y-Min", "y-Max", yBin - 2, yMin, yMax} };
+  if( !AskRebin(this, ax) ) return;
+  emit AboutToRebin();
+  isBusy = true;
+  Rebin(ax[0].nBin, ax[0].lo, ax[0].hi, ax[1].nBin, ax[1].lo, ax[1].hi);
+  isBusy = false;
+  emit ReBinned();
 }
 
 inline void Histogram2D::SaveCuts(QString cutFileName){
@@ -787,10 +841,14 @@ inline void Histogram2D::SaveCuts(QString cutFileName){
     // Define the text to write
     QStringList lines;
 
-    for( int i = 0; i < cutList.size(); i++){
-      lines << "====== "+ cutNameList[i];
-      for( int pt = 0 ; pt < cutList[i].size(); pt ++){
-        lines << QString::number(cutList[i][pt].rx(), 'g', 5) + "," +  QString::number(cutList[i][pt].ry(), 'g', 5);
+    /// Deleted cuts are skipped. They used to be written out as a bare "====== " header with no
+    /// points, which on reload advances the cut counter and the colour cycle for a cut that is
+    /// never created.
+    for( const Cut & cut : cutList ){
+      if( cut.poly.isEmpty() ) continue;
+      lines << "====== "+ cut.name;
+      for( const QPointF & pt : cut.poly ){
+        lines << QString::number(pt.x(), 'g', 5) + "," +  QString::number(pt.y(), 'g', 5);
       }
     }
 
@@ -826,20 +884,8 @@ inline void Histogram2D::LoadCuts(QString cutFileName){
         QString line = in.readLine();
 
         if( line.contains("======") ){
-          if( !tempCut.isEmpty() ) {
-            DrawCut();
-            plottableIDList.push_back(plottableCount() -1 );
-            cutNameList.push_back(cutNameTemp);
-            cutEntryList.push_back(0);
-            QCPItemText * text = new QCPItemText(this);
-            text->setText(cutNameList.last());
-            text->position->setCoords(tempCut[0].rx(), tempCut[0].ry());
-            int colorID = tempCutID% colorCycle.count();
-            text->setColor(colorCycle[colorID].first);
-            cutTextIDList.push_back(itemCount() - 1);
-            cutList.push_back(tempCut);
-            cutIDList.push_back(tempCutID);
-          }
+          /// The header closes the PREVIOUS cut, if there was one.
+          CommitCut(cutNameTemp);
           tempCut.clear();
           tempCutID ++;
           numCut ++;
@@ -850,18 +896,10 @@ inline void Histogram2D::LoadCuts(QString cutFileName){
         }
 
         if( line.contains("#==") ) {
-          DrawCut();
-          plottableIDList.push_back(plottableCount() -1 );
-          cutNameList.push_back(cutNameTemp);
-          cutEntryList.push_back(0);
-          QCPItemText * text = new QCPItemText(this);
-          text->setText(cutNameList.last());
-          text->position->setCoords(tempCut[0].rx(), tempCut[0].ry());
-          int colorID = tempCutID% colorCycle.count();
-          text->setColor(colorCycle[colorID].first);
-          cutTextIDList.push_back(itemCount() - 1);
-          cutList.push_back(tempCut);
-          cutIDList.push_back(tempCutID);
+          /// End-of-file marker closes the last cut. CommitCut() does nothing on an empty
+          /// polygon, which is the case for a file whose last "====== name" header is followed
+          /// straight by this marker -- tempCut[0] there would be out of bounds.
+          CommitCut(cutNameTemp);
           break;
         }else{
           QStringList haha = line.split(",");
@@ -879,8 +917,6 @@ inline void Histogram2D::LoadCuts(QString cutFileName){
       qDebug() << "File read successfully from" << cutFileName;
       qDebug() << " Number of cut loaded " << numCut << ", " << cutList.count();
 
-      // PrintCutEntry();
-      // DrawCut();
       replot();
 
   } else {
