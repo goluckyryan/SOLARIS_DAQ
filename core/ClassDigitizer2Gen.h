@@ -81,7 +81,11 @@ class Digitizer2Gen {
     std::string outFileNameBase;
     char outFileName[100];
     FILE * outFile;
-    unsigned int outFileSize;
+    /// 64-bit so MaxOutFileSize can be raised past 4 GB without the size wrapping and the
+    /// rollover check silently never firing (master:93a76a8). Matches FinishedOutFilesSize.
+    /// If you raise MaxOutFileSize past 4 GB, read the static_assert in
+    /// BrokerServer::HandleGetFileStatus -- this value crosses the broker wire as a u32.
+    uint64_t outFileSize;
     uint64_t FinishedOutFilesSize;
     /// True once SaveDataToFile() hit a write error (or the post-rollover fopen failed): the file
     /// is closed and every hit after is dropped by SaveDataToFile()'s null-file guard. The printf()
@@ -230,7 +234,7 @@ class Digitizer2Gen {
     void OpenOutFile(std::string fileName, const char * mode = "wb"); //overwrite binary
     void CloseOutFile();
     void SaveDataToFile();
-    unsigned int GetFileSize() const {return outFileSize;}
+    uint64_t GetFileSize() const {return outFileSize;}
     uint64_t GetTotalFilesSize() const {return FinishedOutFilesSize + outFileSize;}
     bool     GetFileWriteError() const {return fileWriteError;}
     uint64_t GetDroppedHitCount()  const {return droppedHitCount;}

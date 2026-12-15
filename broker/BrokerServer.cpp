@@ -649,7 +649,17 @@ void BrokerServer::HandleGetFileStatus(const uint8_t* data, size_t len) {
   std::vector<uint8_t> buf;
   PackHeader(buf, RSP_FILE_STATUS);
   PackU64(buf, digi[idx]->GetTotalFilesSize());
-  PackU32(buf, digi[idx]->GetFileSize());
+  /// GetFileSize() is now 64-bit (master:93a76a8) but stays a u32 ON THE WIRE: widening this field
+  /// in place would make an older client misparse every byte AFTER it -- there is no protocol
+  /// version to negotiate, and the append-only note below only protects NEW trailing fields.
+  /// The value fits today because OpenOutFile() uses "wb" (so ftell starts at 0) and the rollover
+  /// check caps growth at MaxOutFileSize. That is an INVARIANT, not a coincidence, so it is pinned
+  /// here: raise MaxOutFileSize past 4 GB and this stops compiling instead of truncating silently.
+  static_assert(MaxOutFileSize < (1ULL << 32),
+                "MaxOutFileSize no longer fits the u32 currentFileSize wire field -- widen the "
+                "field to PackU64 AND update BrokerClient::GetFileStatus's UnpackU32 in the same "
+                "commit, and remember old clients will misparse");
+  PackU32(buf, (uint32_t) digi[idx]->GetFileSize());
   /// appended for the GUI's elog template. Older clients stop reading after currentFileSize,
   /// so adding them at the end does not break them.
   PackU16(buf, digi[idx]->GetOutFileIndex());

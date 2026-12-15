@@ -1387,7 +1387,7 @@ void Digitizer2Gen::OpenOutFile(std::string fileName, const char * mode){
     return;
   }
   fseek(outFile, 0L, SEEK_END);
-  outFileSize = ftell(outFile);  // unsigned int =  Max ~4GB
+  outFileSize = ftell(outFile);
 
 }
 
@@ -1413,7 +1413,11 @@ void Digitizer2Gen::SaveDataToFile(){
     return;
   }
 
-  if( (unsigned long) outFileSize > MaxOutFileSize ){
+  /// No cast needed now that outFileSize is 64-bit; the old `(unsigned long)` cast was only
+  /// there to widen a 32-bit counter, and it hid the fact that the counter could not reach
+  /// the cap. Comparison is unsigned either way, so an ftell error (-1 -> huge) still trips
+  /// the rollover exactly as before (measured, see tests/check_file_size64.cpp).
+  if( outFileSize > MaxOutFileSize ){
     FinishedOutFilesSize += ftell(outFile);
     CloseOutFile();
     outFileIndex ++;
@@ -1509,7 +1513,7 @@ void Digitizer2Gen::SaveDataToFile(){
     return;
   }
 
-  outFileSize = ftell(outFile);  // unsigned int =  Max ~4GB
+  outFileSize = ftell(outFile);
 
 }
 
