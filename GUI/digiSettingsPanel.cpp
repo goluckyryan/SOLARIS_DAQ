@@ -3289,13 +3289,24 @@ void DigiSettingsPanel::ReadBoardSetting(int cbIndex){
       leBdSettingsWrite->setEnabled(false);
       leBdSettingsWrite->clear();
       sbBdSettingsWrite->setEnabled(true);
+      /// setDecimals BEFORE setValue, not after (master:a744906's ordering, adopted -- but NOT for
+      /// the reason master gives, and master's comment names this function ReadSetting because
+      /// a744906 merged the board and channel copies into one; here they are still
+      /// ReadBoardSetting/ReadChannelSetting). Master's comment says QDoubleSpinBox rounds
+      /// setMinimum/setMaximum/setSingleStep to the decimals in force. That does NOT reproduce on
+      /// Qt 6.4.2: a 0.001 step under decimals(0) stays 0.001. What IS rounded is setValue() itself,
+      /// and an unconfigured box defaults to 2 decimals -- so the old order put 50.001 into a
+      /// 2-decimal box, stored 50.000, and the later setDecimals(3) had nothing left to recover.
+      /// Right fix, wrong mechanism; measured in tests/check_iq_decimals.cpp, not reasoned.
+      sbBdSettingsWrite->setDecimals( haha == ANSTYPE::FLOAT ? 3 : 0);
       sbBdSettingsWrite->setMinimum(atof(bdSettings[cbIndex].GetAnswers()[0].first.c_str()));
       sbBdSettingsWrite->setMaximum(atof(bdSettings[cbIndex].GetAnswers()[1].first.c_str()));
       sbBdSettingsWrite->setSingleStep(atof(bdSettings[cbIndex].GetAnswers()[2].first.c_str()));
-      sbBdSettingsWrite->setValue(00);
-      sbBdSettingsWrite->setDecimals(0);
+      /// Was setValue(00): the board row always showed 0 regardless of the parameter's real value,
+      /// so the "write" box could not be used to re-send what was just read. The channel copy
+      /// already showed the value; master made both do so.
+      sbBdSettingsWrite->setValue(ans.toFloat());
     }
-    if( haha == ANSTYPE::FLOAT) sbBdSettingsWrite->setDecimals(3);
     //===== combo Box
     if( haha == ANSTYPE::COMBOX){
       cbBdAns->setEnabled(true);
@@ -3396,13 +3407,21 @@ void DigiSettingsPanel::ReadChannelSetting(int cbIndex){
       leChSettingsWrite->setEnabled(false);
       leChSettingsWrite->clear();
       sbChSettingsWrite->setEnabled(true);
+      /// Order fixed for the same reason as ReadBoardSetting: decimals first, then the range, then
+      /// value. With the old order a first read of a 3-decimal FLOAT landed in a 2-decimal box
+      /// (Qt's default) and was truncated before setDecimals(3) could take effect.
+      sbChSettingsWrite->setDecimals( haha == ANSTYPE::FLOAT ? 3 : 0);
       sbChSettingsWrite->setMinimum(atof(chSettings[cbIndex].GetAnswers()[0].first.c_str()));
       sbChSettingsWrite->setMaximum(atof(chSettings[cbIndex].GetAnswers()[1].first.c_str()));
       sbChSettingsWrite->setSingleStep(atof(chSettings[cbIndex].GetAnswers()[2].first.c_str()));
       sbChSettingsWrite->setValue(ans.toFloat());
-      sbChSettingsWrite->setDecimals(3);
     }
-    if( haha == ANSTYPE::INTEGER) sbBdSettingsWrite->setDecimals(0);
+    /// P41's cross-row bug, deleted: this said `sbBdSettingsWrite->setDecimals(0)` -- the BOARD
+    /// spin box, reached from ReadChannelSetting. Reading an integer CHANNEL parameter silently
+    /// reconfigured the row above it, and because ReadBoardSetting set decimals AFTER its setValue,
+    /// that left the board box at 0 decimals -- which then truncated the next FLOAT the operator
+    /// opened (50.001 -> 50). The two lines were each half of one bug: the typo caused the state,
+    /// the wrong order made it permanent. Neither is visible in the other's file.
     if( haha == ANSTYPE::COMBOX){
       cbChSettingsWrite->setEnabled(true);
       cbChSettingsWrite->clear();
