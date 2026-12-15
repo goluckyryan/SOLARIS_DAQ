@@ -181,6 +181,13 @@ class Digitizer2Gen {
     /// the DAQ and GUI threads call into this object concurrently.
     std::string ErrorMsg(const char * funcName, int ret);
 
+    /// Turn the board's EnStatEvents on if it is off. The board default is False and nothing else
+    /// on the start path sets it, so every statistic reads zero until someone turns it on -- see
+    /// the definition for what "every statistic" means on THIS branch (it is not every readout).
+    /// Returns what it found so the caller logs it: a silent no-op is the failure mode here.
+    enum class StatEvents { On, TurnedOn, BlockedByRun, Failed };
+    StatEvents EnsureStatEvents();
+
     void StartACQ();
     void StopACQ();
     bool IsAcqOn() const {return acqON;}

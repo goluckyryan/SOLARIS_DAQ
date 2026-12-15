@@ -733,8 +733,45 @@ void Digitizer2Gen::AdjustParameterRanges(){
 }
 
 //########################################### DAQ
+Digitizer2Gen::StatEvents Digitizer2Gen::EnsureStatEvents(){
+  /// A dummy has no board to answer, and reporting Failed for one would be a lie about a thing
+  /// that cannot go wrong.
+  if( isDummy || !isConnected ) return StatEvents::On;
+
+  if( ReadValue(PHA::DIG::EnableStatisticEvents) == "True" ) return StatEvents::On;
+
+  /// EnStatEvents is setinrun=false (measured on VX2745 SN 32575: /par/EnStatEvents/setinrun
+  /// reads "false"), so a running board refuses it. Refusing here rather than poking the board
+  /// with a write that cannot land is master:3168f7c's point -- but note this is acqON, OUR flag,
+  /// not the board's per-parameter setinrun table (that is P34, still open). It is enough for
+  /// this one call site and it does not pretend to be more.
+  if( acqON.load(std::memory_order_relaxed) ) return StatEvents::BlockedByRun;
+
+  return WriteValue(PHA::DIG::EnableStatisticEvents, "True") ? StatEvents::TurnedOn
+                                                             : StatEvents::Failed;
+}
+
 void Digitizer2Gen::StartACQ(){
-  
+
+  /// Before arming: the parameter cannot change while acquiring, and arming is the first thing
+  /// that makes it "while acquiring". Both modes funnel through here (BrokerServer.cpp:488,
+  /// DigiManager.cpp:304), so this is the one place that covers both.
+  switch( EnsureStatEvents() ){
+    case StatEvents::TurnedOn:
+      printf("Digitizer2Gen::%s | SN %d | EnStatEvents was off; turned on (board statistics "
+             "read zero without it)\n", __func__, serialNumber);
+      break;
+    case StatEvents::BlockedByRun:
+      printf("Digitizer2Gen::%s | SN %d | WARNING: EnStatEvents is OFF and cannot be set while "
+             "acquiring -- statistics will read zero\n", __func__, serialNumber);
+      break;
+    case StatEvents::Failed:
+      printf("Digitizer2Gen::%s | SN %d | WARNING: failed to set EnStatEvents -- statistics "
+             "will read zero\n", __func__, serialNumber);
+      break;
+    case StatEvents::On: break;   // the normal case; silent on purpose
+  }
+
   SendCommand("/cmd/armacquisition"); // this will also clear data
   SendCommand("/cmd/swstartacquisition");
 
@@ -1540,7 +1577,10 @@ void Digitizer2Gen::ProgramBoard(){
   WriteValue("/par/IOlevel"   , "NIM");
 
   WriteValue("/par/EnAutoDisarmAcq" , "False");
-  WriteValue("/par/EnStatEvents", "true"); // enable for both PHA and PSD (needed for raw decoder scaler)
+  /// Was a bare WriteValue("/par/EnStatEvents", "true") -- which is exactly the string the
+  /// statistics depend on, and it was only reachable from a button nobody presses. Same helper as
+  /// StartACQ so the two cannot disagree about the value or the spelling.
+  EnsureStatEvents();
   
   WriteValue("/par/BoardVetoWidth"    , "0");
   WriteValue("/par/VolatileClockOutDelay"    , "0");
