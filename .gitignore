@@ -24,6 +24,9 @@ moc_*
 *.moc
 *.o
 *.obj
+## compiler-generated header dependencies (-MMD -MP), see broker/Makefile. Build artifacts, not
+## sources: they are regenerated on every compile and are meaningless without the .o beside them.
+*.d
 *.orig
 *.rej
 *.so
