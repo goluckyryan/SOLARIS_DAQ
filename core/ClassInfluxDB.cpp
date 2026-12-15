@@ -296,6 +296,16 @@ void InfluxDB::Execute(){
   }
 }
 
+std::string InfluxDB::QuoteField(const std::string & text){
+  std::string out = "\"";
+  for( char c : text ){
+    if( c == '"' || c == '\\' ){ out += '\\'; out += c; }
+    else if( c == '\n' || c == '\r' ) out += ' ';
+    else out += c;
+  }
+  return out + "\"";
+}
+
 size_t InfluxDB::WriteCallBack(char *contents, size_t size, size_t nmemb, void *userp){
   // printf(" InfluxDB::%s \n", __func__);
   ((std::string*)userp)->append((char*)contents, size * nmemb);

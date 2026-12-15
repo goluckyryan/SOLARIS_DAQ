@@ -29,6 +29,37 @@
 #include <unistd.h>
 #include <algorithm>
 
+/// The InfluxDB line for a run start/stop or experiment change:
+///   RunID,start=<0|1> value=<runID>,expName="<expName>",comment="<comment>"
+///
+/// Five call sites used to build this by hand, and all five had the same two problems:
+///
+///  1. NO ESCAPING. Only spaces were handled, so a comment containing a double-quote closed the
+///     tag early, which breaks the line -- and InfluxDB rejects a WHOLE BATCH containing a
+///     malformed line. One operator typing a quote in a run comment therefore discarded every
+///     channel's scalar points for that write, not just the comment. A newline did the same thing
+///     more quietly.
+///  2. THREE OF THE FIVE MUTATED THE MEMBER IN PLACE.  startComment.replace(' ', '_')  edited the
+///     member that the elog also reads (SetVar("StartComment", startComment) near :3020), so after
+///     a run the run record showed the comment with underscores where the operator typed spaces.
+///     The other two sites were already wrapped in a temporary QString(...) -- which is how the
+///     bug hid: it looked handled.
+///
+/// Quoting is InfluxDB::QuoteField's job (master:9adf1c5); the space->'_' is kept here because
+/// Grafana renders tag values literally and the '_' convention is this project's, not the
+/// protocol's. Applied to a COPY always -- the argument is const, so in-place mutation is now a
+/// compile error rather than a silent edit of the run record.
+static std::string RunIDLine(bool start, int id, const QString & experiment, const QString & comment){
+  auto Quoted = [](const QString & text){
+    std::string s = InfluxDB::QuoteField(text.toStdString());
+    std::replace(s.begin(), s.end(), ' ', '_');
+    return s;
+  };
+  return std::string("RunID,start=") + (start ? "1" : "0") + " value=" + std::to_string(id)
+         + ",expName=" + Quoted(experiment) + ",comment=" + Quoted(comment);
+}
+
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
 
   setWindowTitle("FSU SOLARIS DAQ");
@@ -593,7 +624,7 @@ int MainWindow::StartACQ(){
     influx->ClearDataPointsBuffer();
     if( chkSaveRun->isChecked() ){
       /// on a copy, QString::replace() edits in place and startComment is reused by the stop-run elog
-      influx->AddDataPoint("RunID,start=1 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + QString(startComment).replace(' ', '_').toStdString() + "\"");
+      influx->AddDataPoint(RunIDLine(true, runID, expName, startComment));
     }
     influx->AddDataPoint("StartStop value=1");
     influx->WriteData(DatabaseName.toStdString());
@@ -688,7 +719,7 @@ void MainWindow::StopACQ(){
     influx->ClearDataPointsBuffer();
     if( chkSaveRun->isChecked() ){
       /// on a copy: QString::replace() edits in place, and stopComment is still needed by the elog below
-      influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString()+ "\",comment=\"" + QString(stopComment).replace(' ', '_').toStdString() + "\"");
+      influx->AddDataPoint(RunIDLine(false, runID, expName, stopComment));
     }
     influx->AddDataPoint("StartStop value=0");
     influx->WriteData(DatabaseName.toStdString());
@@ -2689,7 +2720,7 @@ void MainWindow::CreateNewExperiment(const QString newExpName){
   if( influx ){
     influx->ClearDataPointsBuffer();
     startComment = "New experiment [" + expName + "] was created.";
-    influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + startComment.replace(' ', '_').toStdString() + "\"");
+    influx->AddDataPoint(RunIDLine(false, runID, expName, startComment));
     influx->WriteData(DatabaseName.toStdString());
   }
 
@@ -2725,7 +2756,7 @@ void MainWindow::ChangeExperiment(const QString newExpName){
   if( influx ){
     influx->ClearDataPointsBuffer();
     startComment = "Switched to experiment [" + expName + "].";
-    influx->AddDataPoint("RunID,start=0 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString() + "\",comment=\"" + startComment.replace(' ', '_').toStdString() + "\"");
+    influx->AddDataPoint(RunIDLine(false, runID, expName, startComment));
     influx->WriteData(DatabaseName.toStdString());
   }
 
@@ -3186,7 +3217,7 @@ void MainWindow::AppendComment(){
 
     if( influx ){
       influx->ClearDataPointsBuffer();
-      influx->AddDataPoint("RunID,start=1 value=" + std::to_string(runID) + ",expName=\"" + expName.toStdString()+ + "\",comment=\"" + appendComment.replace(' ', '_').toStdString() + "\"");
+      influx->AddDataPoint(RunIDLine(true, runID, expName, appendComment));
       influx->WriteData(DatabaseName.toStdString());
     }
 

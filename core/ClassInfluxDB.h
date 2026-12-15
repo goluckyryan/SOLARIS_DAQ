@@ -33,7 +33,10 @@ class InfluxDB{
     bool connectionOK;
     
     static size_t WriteCallBack(char *contents, size_t size, size_t nmemb, void *userp);
+
+
   
+
     void Execute();
   
   public:
@@ -66,6 +69,18 @@ class InfluxDB{
     /// 2, writeData.
     void AddDataPoint(std::string fullString);
     unsigned int GetDataLength() const {return dataPoints.length();}
+    /// Make free text safe to put inside "..." in an InfluxDB line-protocol tag value, and return
+    /// it ALREADY wrapped in quotes: escapes `"` and `\`, and turns CR/LF into spaces.
+    ///
+    /// Why this exists: a comment containing a single `"` terminates the tag early, which breaks
+    /// the line, and InfluxDB rejects a batch containing a malformed line -- so ONE operator
+    /// comment loses the whole batch, including the scalar points of every channel in it. A
+    /// newline does the same thing more quietly. Escaping is the only fix that keeps the text;
+    /// refusing to write would lose the data too. master:9adf1c5.
+    ///
+    /// Caller-supplied spaces are NOT touched -- the GUI turns those into '_' itself, because
+    /// Grafana renders tag values literally. Kept separate so this stays one job.
+    static std::string QuoteField(const std::string & text);
     void ClearDataPointsBuffer();
     void PrintDataPoints();
     void WriteData(std::string databaseName);
