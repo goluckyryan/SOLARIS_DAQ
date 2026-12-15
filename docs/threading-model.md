@@ -35,12 +35,25 @@ instead — it needs 50 ms.
 | `EventRing` | Analyzer builder worker | Analyzer analysis worker | lock-free, `Reader` holds the cursor |
 | histogram count arrays | analysis worker | GUI thread publishes | `std::atomic<uint32_t>` |
 | `digi[i]->hit` | `ReadDataThread` | **nobody else may touch it** | convention only |
-| digitizer settings (`ReadValue`/`WriteValue`) | GUI, Scope, settings panel | — | **`digiMTX[i]`** |
+| digitizer settings (`ReadValue`/`WriteValue`) | GUI, Scope, settings panel | — | **`DigiManager::digiMutex[d]`** (standalone) / **`BrokerServer::digiMutex[idx]`** (broker) |
 | `realTime`/`deadTime`/`triggerCount`… | `ReadDataThread` (raw path) and `ReadStat()` | `UpdateScalar` | **none** — pre-existing |
 
-`digiMTX[MaxNumberOfDigitizer]` (`mainwindow.cpp:30`, declared `extern` in `CustomThreads.h:11`) is
-the only mutex, and it guards **hardware access**, not data. Held across network round-trips, so
-never take it on a data path — the rings are lock-free precisely so nothing on the hot path has to.
+**What actually guards hardware access, and a correction.** This section used to name
+`digiMTX[MaxNumberOfDigitizer]` (defined `mainwindow.cpp:31`, `extern` in `CustomThreads.h:11`) as
+"the only mutex", guarding `ReadValue`/`WriteValue`. **It never guarded anything: it was declared and
+defined, and no code ever locked it** -- `grep` for a lock over `digiMTX` across `core GUI broker` returns
+zero, which is why removing it (2026-12-14) changed no behaviour. The protection is real but lives one
+layer down, under different names:
+
+- **standalone:** `DigiManager::digiMutex[d]` (`core/DigiManager.h:127`), taken by `WriteValue`
+  (`:241`) and `GetScalarSnapshot` (`:565`) -- 6 lock sites.
+- **broker:** `BrokerServer::digiMutex[idx]` (`broker/BrokerServer.h:53`), taken around every handler
+  that touches the board, including `ReadDataLoop`.
+
+Both are `std::mutex`, held across network round-trips, and the rule below still stands: **never take
+them on a data path** -- the rings are lock-free precisely so nothing on the hot path has to. **The
+lesson is the failure mode, not the name:** a mutex that is declared, defined, documented in three
+files, and never locked looks exactly like protection. `scope.cpp` mentioned it 0 times.
 
 ## The `RingBuffer` contract
 
@@ -90,7 +103,7 @@ ACQ entirely.
 `MainWindow::StopACQ` (`mainwindow.cpp:580-680`) does things in an order that matters:
 
 1. quiesce consumers first — `singleSpectra->stopTimer()`
-2. stop the boards under `digiMTX`
+2. stop the boards (under `DigiManager::digiMutex` in standalone, `BrokerServer::digiMutex` in broker mode -- **not** `digiMTX`, which was never locked; see above)
 3. **join the read threads** — and for a **save run** `Stop()` is deliberately *not* called, so the
    loop drains until FELib returns `CAEN_FELib_Stop`. Forcing it would discard the tail of the run.
 4. only then close the files, so sizes are final
@@ -104,7 +117,7 @@ check at all (`scope.cpp:835-849`).
 - **Never touch a Qt widget off the GUI thread.** Not even indirectly: `Histogram1D::Fill()` writes a
   `QString` into a `QCPItemText`, which is a use-after-free against the GUI thread's `draw()`. See
   `online-analysis-design.md`. `SingleSpectra` still does this; do not copy it.
-- **Never take `digiMTX` on a data path.**
+- **Never take a board mutex on a data path.** (`digiMTX` was removed 2026-12-14 -- declared, documented, never locked.)
 - **Never add a second producer to a `RingBuffer`.**
 - **Hook both ACQ paths**, or handle neither and use your own control like the Analyzer does.
 - Prefer marshalling a call to the thread that owns the state (`Qt::BlockingQueuedConnection`) over

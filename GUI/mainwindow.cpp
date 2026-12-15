@@ -29,8 +29,6 @@
 #include <unistd.h>
 #include <algorithm>
 
-QMutex digiMTX[MaxNumberOfDigitizer]; // kept for scope/digiSettings during migration
-
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
 
   setWindowTitle("FSU SOLARIS DAQ");

@@ -45,8 +45,10 @@ intentional: data keeps flowing while the operator types.
 **2. Quiesce consumers first** — `singleSpectra->stopTimer()` at `:603`, *before* the boards are
 touched.
 
-**3. Stop the boards**, backwards again, each under `digiMTX[i]`: `StopACQ()` then `WaveSaving` back
-to `OnRequest`. `isACQRunning = false`.
+**3. Stop the boards**, backwards again: `StopACQ()` then `WaveSaving` back to `OnRequest`.
+`isACQRunning = false`. ~~each under `digiMTX[i]`~~ -- **this branch never locked `digiMTX`**; the
+symbol was removed 2026-12-14 and the real protection is `DigiManager::digiMutex` /
+`BrokerServer::digiMutex` (`threading-model.md`).
 
 **4. Join the read threads** (`:654-658`) — and here is the subtle part:
 
