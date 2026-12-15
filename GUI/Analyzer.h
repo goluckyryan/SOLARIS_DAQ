@@ -128,6 +128,12 @@ private:
 
 //^============================================================ workers
 
+/// Events per BuildWorker/AnaWorker batch. Bounded, so a GUI call queued to the worker (the
+/// parameter fence) waits at most one batch. A caller that must reach the END of the stream --
+/// AnaWorker::Stop -- loops until a batch comes back short of this, which is how it knows it drained
+/// everything rather than just the last batch it happened to ask for.
+static constexpr long AnalyzerBatch = 20000;
+
 /// Drains the per-board hit rings into the event ring. Owns all OnlineEventBuilder state.
 class BuildWorker : public QObject {
   Q_OBJECT
@@ -159,7 +165,7 @@ public slots:
   void ApplyChannel(int * digi, int * channel, int d, int c);
   void ApplyFlag(bool * value, bool v);
 private:
-  void Drain();
+  long Drain();                  ///< one batch; returns the events processed
   EventRing      * ring;
   Analysis       * ana = nullptr;
   QtHistRegistry * reg = nullptr;

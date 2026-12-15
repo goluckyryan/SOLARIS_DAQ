@@ -233,7 +233,7 @@ void BuildWorker::Stop(){
 
 void BuildWorker::Tick(){
   /// Bounded, so a GUI thread blocking on one of our slots never waits long.
-  eb->BuildEvents(false, 20000);
+  eb->BuildEvents(false, AnalyzerBatch);
 }
 
 //^============================================================ AnaWorker
@@ -256,19 +256,27 @@ void AnaWorker::Start(int periodMs){
 
 void AnaWorker::Stop(){
   timer->stop();
-  Drain();                           // the builder already flushed; take what it left
+  /// The builder already flushed (Analyzer.cpp:696 stops it on a BlockingQueuedConnection FIRST, so
+  /// the ring is final by the time we get here). Take ALL it left, not one batch: a single Drain()
+  /// hands back at most AnalyzerBatch events, so a tail larger than that was silently dropped and
+  /// OnRunStop() then ran over a short count. Loop until a batch comes back short -- that is the only
+  /// signal that the ring is empty rather than merely larger than one batch. Bounded: the event ring
+  /// holds EventRingSize (131072), so this is at most 7 iterations, and it runs on the analysis
+  /// thread, not the GUI's.
+  while( Drain() >= AnalyzerBatch ){}
   if( ana ) ana->OnRunStop();
 }
 
 void AnaWorker::Tick(){ Drain(); }
 
-void AnaWorker::Drain(){
-  if( ana == nullptr || reg == nullptr ) return;
-  int n = 0;
-  while( n < 20000 && reader.Next(*ring, scratch) ){
+long AnaWorker::Drain(){
+  if( ana == nullptr || reg == nullptr ) return 0;
+  long n = 0;
+  while( n < AnalyzerBatch && reader.Next(*ring, scratch) ){
     ana->ProcessEvent(scratch.data(), (int)scratch.size(), *reg);
     n++;
   }
+  return n;
 }
 
 void AnaWorker::ApplyChannel(int * digiPtr, int * channel, int d, int c){
