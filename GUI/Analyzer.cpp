@@ -18,8 +18,17 @@ QtHistRegistry::QtHistRegistry(QWidget * plotParent_, QGridLayout * plotLayout_,
     ctrlParent(ctrlParent_), ctrlLayout(ctrlLayout_),
     digiManager(digiManager_), boardIndex(boardIndex_) {}
 
+bool QtHistRegistry::RefuseIfSealed(const std::string & what){
+  if( !IsSealed() ) return false;
+  printf("Analyzer: REFUSED %s -- declared while the analysis thread is running.\n"
+         "         Declare() must happen with the workers stopped (core/Analysis.h); a vector\n"
+         "         realloc here would free memory the analysis thread is indexing.\n", what.c_str());
+  return true;
+}
+
 int QtHistRegistry::Hist1D(const char * name, const char * xLabel,
                            int nBin, double xMin, double xMax, int row, int col){
+  if( RefuseIfSealed(std::string("1D histogram \"") + name + "\" declared mid-run") ) return -1;
 
   /// Histogram1D::Rebin silently clamps at 1000 bins; clamp here so the axis and our count array
   /// cannot disagree, and say so rather than mis-binning quietly.
@@ -46,6 +55,7 @@ int QtHistRegistry::Hist1D(const char * name, const char * xLabel,
 int QtHistRegistry::Hist2D(const char * name, const char * xLabel, const char * yLabel,
                            int nX, double xMin, double xMax,
                            int nY, double yMin, double yMax, int row, int col){
+  if( RefuseIfSealed(std::string("2D histogram \"") + name + "\" declared mid-run") ) return -1;
 
   /// Histogram2D stores xBin = requested + 2 guard bins and clamps the total at 1002, so the
   /// usable request is 1000. Same reasoning as above.
@@ -74,6 +84,7 @@ int QtHistRegistry::Hist2D(const char * name, const char * xLabel, const char * 
 }
 
 void QtHistRegistry::ChannelParam(const char * label, int * digiPtr, int * chPtr){
+  if( RefuseIfSealed(std::string("channel parameter \"") + label + "\" declared mid-run") ) return;
 
   QWidget * line = new QWidget(ctrlParent);
   QGridLayout * lay = new QGridLayout(line);
@@ -98,6 +109,7 @@ void QtHistRegistry::ChannelParam(const char * label, int * digiPtr, int * chPtr
 }
 
 void QtHistRegistry::BoolParam(const char * label, bool * value){
+  if( RefuseIfSealed(std::string("flag \"") + label + "\" declared mid-run") ) return;
   QCheckBox * cb = new QCheckBox(label, ctrlParent);
   cb->setChecked(*value);
   ctrlLayout->addWidget(cb);
@@ -554,6 +566,19 @@ void Analyzer::Reload(){
 
 void Analyzer::SelectAnalysis(const QString & name){
 
+  /// Self-defence, not a repeat of the guards above. SelectAnalysis DELETES the registry, so it is
+  /// the one declaration path where getting this wrong is a use-after-free rather than a dropped
+  /// plot: the analysis thread would be indexing h1[] inside an object being destroyed. Its three
+  /// current callers all stop the run first (the constructor before anything can run, Reload() and
+  /// the cbAnalysis handler via SetEnabled(false)) -- but that is a convention each FUTURE caller
+  /// has to know, and nothing here enforces it. Refusing is also the safe answer rather than merely
+  /// a loud one: leaving the current analysis running costs nothing, while proceeding loses the
+  /// object under the thread using it.
+  if( registry && registry->IsSealed() ){
+    Log("REFUSED to switch analysis while one is running -- uncheck Enable first", true);
+    return;
+  }
+
   if( registry ){ registry->Destroy(); delete registry; registry = nullptr; }
   plugin.Destroy(analysis);        // the plugin allocated it, so the plugin frees it
   analysis = nullptr;
@@ -689,6 +714,9 @@ void Analyzer::SetEnabled(bool on){
       digiManager->GetDigitizer(boardIndex[k])->fillHitRing.store(true, std::memory_order_relaxed);
     }
 
+    /// Seal BEFORE the workers start: from here until the Stop() calls below return, the analysis
+    /// thread may be inside ProcessEvent -> Fill1/Fill2, indexing h1/h2.
+    if( registry ) registry->Seal();
     QMetaObject::invokeMethod(buildWorker, [this](){ buildWorker->Start(20); },
                               Qt::BlockingQueuedConnection);
     QMetaObject::invokeMethod(anaWorker,   [this](){ anaWorker->Start(20); },
@@ -705,6 +733,12 @@ void Analyzer::SetEnabled(bool on){
                               Qt::BlockingQueuedConnection);
     QMetaObject::invokeMethod(anaWorker,   [this](){ anaWorker->Stop(); },
                               Qt::BlockingQueuedConnection);
+    /// Both BlockingQueuedConnections above have RETURNED, which is the whole point: the worker
+    /// ran Stop() -- including its final drain, the last thing that can call Fill1/Fill2 -- on its
+    /// own thread, and the GUI thread waited for it. So the analysis thread is provably parked here
+    /// and declarations are safe again. Unseal after, never before: unsealing first would re-open
+    /// the window this flag exists to close.
+    if( registry ) registry->Unseal();
 
     /// Flag off only -- do NOT clear the ring here. A DAQ thread that read fillHitRing as true a
     /// moment ago can still be inside push(), and clear() memsets the buffer and resets the write

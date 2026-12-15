@@ -72,6 +72,28 @@ public:
   void Fill1(int id, double x) override;
   void Fill2(int id, double x, double y) override;
 
+  /// True while the analysis worker may be running, and therefore while h1/h2/chanWidget/flagWidget
+  /// may be INDEXED by `ProcessEvent`. Set before the workers start, cleared after they are parked
+  /// (`Analyzer::SetEnabled`), both on the GUI thread.
+  ///
+  /// WHY THIS EXISTS (P37, 2026-12-14). master:d1236b7 replaced these `std::vector`s with a
+  /// fixed-capacity `SlotList` because a `push_back` during a concurrent read reallocates the
+  /// internal pointer array. On THIS branch that race is not reachable: `Analysis.h` requires
+  /// Declare() on the GUI thread WITH THE WORKERS STOPPED, and the only two callers of
+  /// SelectAnalysis() (the constructor and Reload(), which calls SetEnabled(false) first) honour
+  /// it. So SlotList would harden a path that does not exist here, and was NOT ported.
+  ///
+  /// What WAS done is make the precondition impossible to break silently. Before this flag the
+  /// guarantee existed only as a sentence in a header, which is precisely how `digiMTX` ended up
+  /// "documented in three files and never locked" (AGENT.md 38 / update_from_master 2l) -- except
+  /// inverted: there protection was claimed and absent; here it is real and merely INVISIBLE, and
+  /// an invisible invariant is one deleted `BlockingQueuedConnection` away from being a
+  /// use-after-free that no test covers. A declaration that arrives while sealed is now REFUSED
+  /// and logged rather than racing.
+  bool IsSealed() const { return sealed.load(std::memory_order_acquire); }
+  void Seal()   { sealed.store(true,  std::memory_order_release); }
+  void Unseal() { sealed.store(false, std::memory_order_release); }
+
   //---- GUI thread only
   void Publish();      ///< counts -> widgets
   void ClearCounts();  ///< zero everything; used when a parameter changes
@@ -117,6 +139,13 @@ private:
   std::vector<std::unique_ptr<H1>> h1;
   std::vector<std::unique_ptr<H2>> h2;
   std::vector<uint32_t>            scratch;   ///< GUI thread only
+  std::atomic<bool>                sealed{false};
+  /// Refuse a declaration that arrives while the analysis thread may be indexing. Returns true when
+  /// the caller should ABORT the declaration. Loud rather than silent: a missing histogram is a
+  /// wrong-looking plot, and the log line says why. Returns -1 from Hist1D/Hist2D, which analyses
+  /// already handle (Fill1/Fill2 bounds-check the id), so the failure degrades to a dropped plot
+  /// instead of taking the DAQ down -- the same policy as a plugin .so that fails to load.
+  bool RefuseIfSealed(const std::string & what);
 
   QWidget      * plotParent;
   QGridLayout  * plotLayout;
