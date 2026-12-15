@@ -476,7 +476,266 @@ bool Digitizer2Gen::SameSettingForPath(const char * parameter, const std::string
   return SameSetting(*reg, wrote, back);
 }
 
+Digitizer2Gen::ChangeLogger Digitizer2Gen::changeLogger;
+
+/// How many indices a ch_index of -1 covers for this parameter type (0 = a board setting).
+/// Same switch as the verify loop in WriteValueImpl -- deliberately duplicated rather than shared,
+/// because that one is inside a lambda that only runs on a real board.
+static int ChangeIndexCount(const Reg & para, int nChannels){
+  switch( para.GetType() ){
+    case TYPE::CH            : return nChannels;
+    case TYPE::VGA: case TYPE::LVDS : return 4;
+    case TYPE::GROUP         : return MaxNumberOfGroup;
+    default                  : return 0;
+  }
+}
+
+std::string Digitizer2Gen::WhereText(const Reg & para, int ch_index) const {
+  std::string name;
+  switch( para.GetType() ){
+    case TYPE::CH   : name = "CH";    break;
+    case TYPE::VGA  : name = "VGA";   break;
+    case TYPE::LVDS : name = "LVDS";  break;
+    case TYPE::GROUP: name = "Group"; break;
+    default         : return "";      /// a board setting has no index to name
+  }
+  return name + ":" + (ch_index < 0 ? std::string("All") : std::to_string(ch_index));
+}
+
+/// The cached value for a write target. ch_index < 0 is a wildcard: the answer is the shared value,
+/// or "(mixed)" when the channels do not agree -- saying "All: 200 -> 300" when only some of them
+/// were at 200 would be a fabricated old value.
+std::string Digitizer2Gen::MemoryValueText(const Reg & para, int ch_index){
+  const int n = ChangeIndexCount(para, nChannels);
+  if( n == 0 || ch_index >= 0 ) return GetSettingValueFromMemory(para, ch_index < 0 ? 0 : ch_index);
+  const std::string first = GetSettingValueFromMemory(para, 0);
+  for( int i = 1; i < n; i++ ){
+    if( GetSettingValueFromMemory(para, i) != first ) return "(mixed)";
+  }
+  return first;
+}
+
+/// Every WRITABLE setting memory holds, in a fixed order so two snapshots line up entry by entry.
+/// Read-only parameters (temperatures, counters) are left out: they move by themselves and would
+/// show up as changes nobody made.
+///
+/// Ours differs from master's by the storage, not the intent: master added chSettingTable/chValue
+/// (P17) and iterates one table x 64 channels; here the tables are chSettings[ch][i], 64 copies of
+/// one vector. Same entries, different subscript. P17 has not landed on this branch (campaign
+/// step 14), so porting master's loop verbatim would not compile.
+std::vector<SettingSnap> Digitizer2Gen::SnapshotSettings(){
+  std::vector<SettingSnap> snap;
+  for( const Reg & r : boardSettings ){
+    if( r.ReadWrite() == RW::ReadOnly ) continue;
+    snap.push_back({ &r, &r, -1, r.GetValue() });
+  }
+  for( int i = 0; i < 4; i++ ){
+    if( VGASetting[i].ReadWrite() != RW::ReadOnly ) snap.push_back({ &VGASetting[i], &VGASetting[i], i, VGASetting[i].GetValue() });
+    for( const Reg & r : LVDSSettings[i] ){
+      if( r.ReadWrite() != RW::ReadOnly ) snap.push_back({ &r, &r, i, r.GetValue() });
+    }
+  }
+  for( int i = 0; i < MaxNumberOfGroup; i++ ){
+    if( InputDelay[i].ReadWrite() != RW::ReadOnly ) snap.push_back({ &InputDelay[i], &InputDelay[i], i, InputDelay[i].GetValue() });
+  }
+
+  /// PARAMETER-major, channel-minor -- deliberately the opposite nesting from the chSettings[]
+  /// storage. The merge step below collapses runs of "same parameter, same old -> new, adjacent
+  /// indices" into CH:All / CH:1-3,7, and it can only do that if a parameter's channels sit next
+  /// to each other. Channel-major order put them nSettings apart, so a 64-channel change would
+  /// have logged 64 lines and "All" could never form. master gets this for free because its
+  /// chSettingTable is one vector indexed by channel inside.
+  ///
+  /// The table is chSettings[0]'s; the VALUE comes from each channel's own copy. Bounded per
+  /// channel: every channel's vector is assigned from the same AllSettings, but a shorter one
+  /// must not be indexed past its end.
+  const int nSet = (int) chSettings[0].size();
+  for( int i = 0; i < nSet; i++ ){
+    const Reg & proto = chSettings[0][i];
+    if( proto.ReadWrite() == RW::ReadOnly ) continue;
+    for( int ch = 0; ch < nChannels && ch < MaxNumberOfChannel; ch++ ){
+      if( i >= (int) chSettings[ch].size() ) continue;
+      snap.push_back({ &chSettings[ch][i], &proto, ch, chSettings[ch][i].GetValue() });
+    }
+  }
+  return snap;
+}
+
+/// Are two CACHED strings the same setting? Both sides here come from settings memory, so there is
+/// no Reg-and-answer-type to compare BY the way SameSetting has -- this is the value-vs-value
+/// question master's SameSettingValue answers. Reuses this file's existing helpers (sscan,
+/// NumEqual, IntEqual, TokensEqual) rather than importing master's parallel implementation, so
+/// there is one set of rules for "the board's text means the same number" in the tree.
+static bool SameCachedValue(const std::string & a, const std::string & b, double step){
+  if( a == b ) return true;
+  double x = 0, y = 0;
+  if( sscan(a, x) && sscan(b, y) ){
+    const double tol = std::max( step > 0 ? 0.5 * step * (1 - 1e-9) : 0.0,
+                                 1e-9 + 1e-7 * std::max(std::fabs(x), std::fabs(y)) );
+    return std::fabs(x - y) <= tol;
+  }
+  if( IntEqual(a, b) ) return true;
+  return TokensEqual(a, b);
+}
+
+void Digitizer2Gen::PushChange(const SettingChange & c){
+  if( !changeLogger ) return;
+  if( groupDepth > 0 ){
+    /// Inside a group: only failures are collected here. The successes will show up in the
+    /// before/after comparison at EndChangeGroup, which is what catches the writes that never
+    /// reached a WriteValue(Reg) at all (a settings file, ProgramChannels' raw-string path).
+    if( !c.ok ) groupFailures.push_back(c);
+    return;
+  }
+  changeLogger(serialNumber, "", { c });
+}
+
+void Digitizer2Gen::BeginChangeGroup(const std::string & title){
+  if( !changeLogger ) return;
+  if( groupDepth++ > 0 ) return;      /// nested: the outer group already covers this span
+  groupTitle = title;
+  groupBefore = SnapshotSettings();
+  groupFailures.clear();
+}
+
+void Digitizer2Gen::EndChangeGroup(){
+  if( groupDepth == 0 ) return;
+  if( --groupDepth > 0 ) return;
+
+  struct Diff { const Reg * reg; const Reg * proto; int index; std::string oldV, newV; };
+  std::vector<Diff> diffs;
+  const std::vector<SettingSnap> after = SnapshotSettings();
+
+  /// Was settings memory actually POPULATED when the group opened? A Reg's cached value starts as
+  /// an empty string and only becomes real when the board is read, so on a board that has never
+  /// been read the "before" snapshot is a wall of empty strings -- and a group that reads the
+  /// board on its way out (Reset Board, Scope re-program) would then report EVERY writable
+  /// setting as " -> 50", ~2700 lines of changes nobody made. In the normal GUI flow the boards
+  /// are read at open so this never fires; it is the guard for the flow that does not.
+  ///
+  /// Judged on a majority, not exactly zero: a parameter that is legitimately always empty (a
+  /// write-only register, an unset string) must not by itself look like an uninitialised cache.
+  {
+    int nBlank = 0;
+    for( const SettingSnap & b : groupBefore ) if( b.value.empty() ) nBlank++;
+    const bool looksUnread = !groupBefore.empty() && nBlank * 2 > (int) groupBefore.size();
+    if( looksUnread ){
+      groupBefore.clear();
+      /// The failures are still TRUE and still worth reporting -- they came from a write, not from
+      /// a comparison. Only the diff is fabricated, so only the diff is dropped. Reported first:
+      /// groupFailures is what is being handed over, so it cannot be cleared before this.
+      if( changeLogger && !groupFailures.empty() )
+        changeLogger(serialNumber, groupTitle, groupFailures);
+      groupFailures.clear();
+      return;
+    }
+  }
+
+  /// Position-by-position, so both snapshots must be the same shape. If the tables changed size
+  /// under us (a re-open inside a group) the comparison is meaningless and the group reports
+  /// nothing but its failures -- better quiet than a fabricated diff.
+  if( after.size() == groupBefore.size() ){
+    for( size_t i = 0; i < after.size(); i++ ){
+      const SettingSnap & b = groupBefore[i];
+      const SettingSnap & a = after[i];
+      if( a.reg != b.reg || a.proto != b.proto || a.index != b.index ) continue;   /// shape changed after all
+      const double step = a.reg->GetAnswers().size() >= 3
+                        ? std::fabs(atof(a.reg->GetAnswers()[2].first.c_str())) : 0.0;
+      if( SameCachedValue(b.value, a.value, step) ) continue;
+      /// A write-only setting holds nothing until it is first written; that is not a change to show.
+      if( b.value.empty() && a.reg->ReadWrite() == RW::WriteOnly ) continue;
+      diffs.push_back({ a.reg, a.proto, a.index, b.value, a.value });
+    }
+  }
+
+  /// Merge: the same parameter with the same old -> new on several consecutive indices becomes one
+  /// line, "CH:All" or "CH:1-3,7". The snapshot lists a parameter's channels next to each other,
+  /// so consecutive-in-vector == consecutive-in-index.
+  std::vector<SettingChange> changes;
+  for( size_t i = 0; i < diffs.size(); ){
+    const Diff & first = diffs[i];
+    std::vector<int> idx = { first.index };
+    size_t j = i + 1;
+    /// proto, not reg: chSettings[] holds a separate Reg per channel, so `reg` is different for
+    /// every channel of the SAME parameter and the run would never form.
+    while( first.index >= 0 && j < diffs.size() && diffs[j].proto == first.proto
+           && diffs[j].oldV == first.oldV && diffs[j].newV == first.newV ){
+      idx.push_back(diffs[j].index);
+      j++;
+    }
+    std::string where = WhereText(*first.reg, first.index);
+    if( idx.size() > 1 ){
+      std::string list;
+      if( (int) idx.size() == ChangeIndexCount(*first.reg, nChannels) ){
+        list = "All";
+      }else{
+        for( size_t k = 0; k < idx.size(); ){
+          size_t m = k;
+          while( m + 1 < idx.size() && idx[m+1] == idx[m] + 1 ) m++;
+          if( !list.empty() ) list += ",";
+          list += std::to_string(idx[k]) + (m > k ? "-" + std::to_string(idx[m]) : "");
+          k = m + 1;
+        }
+      }
+      where = where.substr(0, where.find(':') + 1) + list;
+    }
+    changes.push_back({ first.reg->GetPara(), where, first.oldV, first.newV, true, "" });
+    i = j;
+  }
+  changes.insert(changes.end(), groupFailures.begin(), groupFailures.end());
+  groupBefore.clear();
+  groupFailures.clear();
+
+  /// Nothing changed and nothing failed: no delivery at all. master delivers the empty list and
+  /// leaves it to the consumer to drop it, which works but costs a cross-thread invokeMethod per
+  /// no-op group -- and Start Run / Scope start open a group on EVERY run, so the common case is
+  /// the empty one. Dropping it here also makes it impossible for a consumer to print the
+  /// "0 setting(s) changed" line that would otherwise be its own bug to guard.
+  if( changeLogger && !changes.empty() ) changeLogger(serialNumber, groupTitle, changes);
+}
+
+/// A change this object did not perform itself. The broker client's writes go over RPC, so there
+/// is no local board write to hook -- the answer arrives as (requested, readback, status) and this
+/// is where all three are in hand at once. Same grouping rules as a real write.
+void Digitizer2Gen::ReportSettingChange(const Reg & para, int ch_index, const std::string & requested,
+                                        const std::string & readback, bool ok, const std::string & why){
+  if( !changeLogger ) return;
+  const std::string oldValue = MemoryValueText(para, ch_index);
+  const std::string newValue = ok ? (readback.empty() ? requested : readback) : requested;
+  /// A write that changed nothing is not a change. Judged on the SAME rule as the rest of the
+  /// change log (cached-value equality), or a panel re-committing the current value would log.
+  if( ok && SameCachedValue(oldValue, newValue,
+        para.GetAnswers().size() >= 3 ? std::fabs(atof(para.GetAnswers()[2].first.c_str())) : 0.0) ) return;
+  PushChange(SettingChange{ para.GetPara(), WhereText(para, ch_index), oldValue,
+                            newValue, ok, ok ? "" : why });
+}
+
+/// WriteValue(Reg) with the change log: the old value comes from memory before the write, the new
+/// one after (memory then holds what the board took, because WriteValueImpl caches the read-back).
+/// Nothing is reported when nothing changed; a failed write is always reported, with the reason.
 bool Digitizer2Gen::WriteValue(const Reg para, std::string value, int ch_index){
+  if( !changeLogger ) return WriteValueImpl(para, value, ch_index);
+
+  const std::string oldValue = MemoryValueText(para, ch_index);
+  const bool ok = WriteValueImpl(para, value, ch_index);
+  const std::string newValue = MemoryValueText(para, ch_index);
+
+  const double step = para.GetAnswers().size() >= 3
+                    ? std::fabs(atof(para.GetAnswers()[2].first.c_str())) : 0.0;
+  if( ok && SameCachedValue(oldValue, newValue, step) ) return ok;
+
+  PushChange(SettingChange{ para.GetPara(), WhereText(para, ch_index), oldValue,
+                            ok ? newValue : value, ok, ok ? "" : lastWriteError });
+  return ok;
+}
+
+/// Write + cache, no change log. Split out of WriteValue(Reg, ...) exactly as master:13455f8 does,
+/// and for the same reason: the logging wrapper below needs to see the value the memory held both
+/// before and after one write. It is also the entry point a caller uses when it is only POPULATING
+/// the cache with a value it did not ask the board to set -- DigiManager in broker mode feeds the
+/// RPC read-back in here, so a read does not become a logged change and a broker write is not
+/// logged twice.
+bool Digitizer2Gen::WriteValueImpl(const Reg para, std::string value, int ch_index){
   lastWriteError.clear();
   const std::string fullPara = para.GetFullPara(ch_index, nChannels);
 

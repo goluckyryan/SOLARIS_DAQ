@@ -5,8 +5,10 @@
 #include <CAEN_FELib.h>
 #include <atomic>
 #include <cstdlib>
+#include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "Hit.h"
 #include "LeanHit.h"
@@ -36,6 +38,34 @@ struct TraceSnapshot {
 };
 
 #include "DigiParameters.h"
+
+/// One setting change, for the change log (see Digitizer2Gen::changeLogger). master:13455f8 (P36).
+/// oldValue comes from the settings memory BEFORE the write, newValue is what the memory holds
+/// AFTER it -- i.e. what the board took, not what was asked for. When the write failed, newValue
+/// is the requested value and ok is false with `why` naming the cause.
+struct SettingChange {
+  std::string para;      /// parameter name, e.g. "ChThreshold"
+  std::string where;     /// "CH:5", "CH:All", "VGA:0", ... ; empty for a board setting
+  std::string oldValue;  /// from memory before the write; "(mixed)" if the channels differed
+  std::string newValue;  /// what the board has now; the requested value if the write failed
+  bool ok = true;
+  std::string why;       /// why it failed
+};
+
+/// One entry of a settings-memory snapshot: which Reg, which index of it, and the cached value.
+/// The Reg is held by POINTER -- the tables are built once and never resized -- so two snapshots
+/// taken across a group compare entry by entry. File scope (not nested) because the private
+/// group-state members below name it before the public section where it is used.
+struct SettingSnap {
+  const Reg * reg;   /// the object whose value this is (per-channel copy for a CH parameter)
+  const Reg * proto; /// WHICH PARAMETER, for merging: chSettings[] is 64 separate copies of one
+                     /// table (P17's point), so `reg` differs per channel and cannot identify a
+                     /// parameter across channels. This points at chSettings[0][i] -- stable for a
+                     /// given parameter, and the same object master's single chSettingTable would
+                     /// have given. Board / VGA / LVDS / group entries use reg itself.
+  int index;         /// channel / VGA / LVDS / group index; -1 for a board setting
+  std::string value;
+};
 
 //^=================== Digitizer Class
 class Digitizer2Gen {
@@ -110,6 +140,16 @@ class Digitizer2Gen {
     Reg VGASetting[4]; 
     Reg InputDelay[16];
 
+    /// change-log state (P36). groupDepth > 0 means single writes are folded into the group
+    /// instead of being reported one by one.
+    int groupDepth = 0;
+    std::string groupTitle;
+    std::vector<SettingSnap> groupBefore;
+    std::vector<SettingChange> groupFailures;
+    std::string WhereText(const Reg & para, int ch_index) const;
+    std::string MemoryValueText(const Reg & para, int ch_index);
+    void PushChange(const SettingChange & c);
+
     std::unordered_map<std::string, int> boardMap;
     std::unordered_map<std::string, int> LVDSMap;
     std::unordered_map<std::string, int> chMap;
@@ -117,6 +157,58 @@ class Digitizer2Gen {
   public:
     Digitizer2Gen();
     ~Digitizer2Gen();
+
+    /// ---------------------------------------------------------------- change log (P36)
+    /// Told about every setting change so the GUI can log it. Static: set once, covers every
+    /// board. Unset (the CLI, the broker's own process, every test that does not want it) means
+    /// nothing is collected and no snapshot is taken -- the writes behave exactly as before.
+    /// May be called from any thread; the receiver is expected to marshal to its own.
+    ///   title empty : one write through WriteValue(Reg) -- one entry, and only if the value
+    ///                 actually changed or the write failed.
+    ///   title given : the end of a ChangeGroup -- everything in settings memory that differs
+    ///                 from where the group started, plus every write that failed inside it.
+    using ChangeLogger = std::function<void(unsigned int serialNumber, const std::string & title,
+                                            const std::vector<SettingChange> & changes)>;
+    static ChangeLogger changeLogger;
+
+    /// For a block of writes (load a settings file, program defaults, copy, reset, the scope's
+    /// temporary settings, ...): the single writes are not reported one by one; at the end the
+    /// whole settings memory is compared with its start and the differences are reported
+    /// together, merged across channels. RAII, and nestable -- an inner group joins the outer.
+    ///
+    /// The comparison is only as honest as the memory it reads: a group must not end before the
+    /// writes it covers have updated the cache. In BROKER mode the client's Digitizer2Gen is a
+    /// dummy whose memory is fed by RPC, so a group opened there sees only what has been applied
+    /// to this client -- see DigiManager::ReportSettingChange, which reports broker writes
+    /// directly instead of by diffing.
+    class ChangeGroup {
+      public:
+        ChangeGroup(Digitizer2Gen * digi, const std::string & title) : d(digi) { if( d ) d->BeginChangeGroup(title); }
+        ~ChangeGroup() { if( d ) d->EndChangeGroup(); }
+        ChangeGroup(const ChangeGroup &) = delete;
+        ChangeGroup & operator=(const ChangeGroup &) = delete;
+      private:
+        Digitizer2Gen * d;
+    };
+    void BeginChangeGroup(const std::string & title);
+    void EndChangeGroup();
+
+    /// Report a change that this object did NOT perform through WriteValue(Reg) -- the broker
+    /// client's writes go over RPC, so the answer arrives as (requested, readback, status) and
+    /// there is no local write to hook. Respects an open ChangeGroup the same way a real write
+    /// does: failures join it, successes are already in its diff.
+    void ReportSettingChange(const Reg & para, int ch_index, const std::string & requested,
+                             const std::string & readback, bool ok, const std::string & why);
+
+    /// Write + cache, WITHOUT the change log. For a caller that is only populating the cache with
+    /// a value it did not ask the board to set -- DigiManager in broker mode, which writes the
+    /// read-back it got over RPC back into the local dummy. Going through WriteValue there would
+    /// log every read as a change and every broker write twice.
+    bool WriteValueImpl(const Reg para, std::string value, int ch_index);
+
+    /// One settings-memory snapshot, in a fixed order so two snapshots compare entry by entry.
+    /// Public for the test (tests/check_setting_changelog.cpp); nothing else should need it.
+    std::vector<SettingSnap> SnapshotSettings();
 
     unsigned int GetSerialNumber() const {return serialNumber;}
     std::string    GetFPGAType()     const {return FPGAType;}

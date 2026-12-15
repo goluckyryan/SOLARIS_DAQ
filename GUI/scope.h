@@ -238,6 +238,14 @@ private:
 
   bool allowChange;
 
+  /// Is the scope's own temporary configuration live on the boards right now? Set by
+  /// StartScope(), cleared by StopScope(). StopScope() is ALSO reached from closeEvent() and the
+  /// destructor, and it restores the channel-enable / clock / WaveSaving backup taken at the last
+  /// start -- so without this flag, simply closing the scope window (or quitting) wrote that stale
+  /// backup back to the board, long after the user had changed those settings elsewhere.
+  /// master:13455f8 fixed this on master; the same code is here. P36.
+  bool scopeRunning = false;
+
   void ChangeDigitizer();
 
   void PlotSnapshot(const TraceSnapshot & ts, unsigned int traceLength, int sample2ns);

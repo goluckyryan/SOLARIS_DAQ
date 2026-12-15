@@ -202,7 +202,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
       bnResetBd[iDigi] = new QPushButton("Reset Board", digiTab[iDigi]);
       bnLayout->addWidget(bnResetBd[iDigi], rowId, 2, 1, 2);
       connect(bnResetBd[iDigi], &QPushButton::clicked, this, [=](){
-         SendLogMsg("Reset Digitizer-" + QString::number(digiManager->GetSerialNumber(ID)));
+         /// RefreshSettings() re-reads the board into settings memory, so the group's
+         /// before/after comparison is honest: it reports what the reset actually changed. P36.
+         Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID), "Reset Digitizer");
          if( digiManager->GetDigitizer(ID) ) digiManager->GetDigitizer(ID)->Reset();
          RefreshSettings();
       });
@@ -307,14 +309,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         connect(cbbEnClockFrontPanel[iDigi], &RComboBox::currentIndexChanged, this, [=](){
           if( !enableSignalSlot ) return;
           //printf("%s %d  %s \n", para.GetPara().c_str(), ch_index, cbb->currentData().toString().toStdString().c_str());
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::EnableClockOutFrontPanel.GetPara());
-          msg += " = " + cbbEnClockFrontPanel[ID]->currentData().toString();
           if( digiManager->WriteValue(ID, PHA::DIG::EnableClockOutFrontPanel, cbbEnClockFrontPanel[ID]->currentData().toString().toStdString())){
-            SendLogMsg(msg + "|OK.");
             cbbEnClockFrontPanel[ID]->setStyleSheet("");
           }else{
-            SendLogMsg(msg + "|Fail.");
             cbbEnClockFrontPanel[ID]->setStyleSheet("color:red;");
           }
         });
@@ -364,14 +361,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         connect(cbbAutoDisarmAcq[iDigi], &RComboBox::currentIndexChanged, this, [=](){
           if( !enableSignalSlot ) return;
           //printf("%s %d  %s \n", para.GetPara().c_str(), ch_index, cbb->currentData().toString().toStdString().c_str());
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::EnableAutoDisarmACQ.GetPara());
-          msg += " = " + cbbAutoDisarmAcq[ID]->currentData().toString();
           if( digiManager->WriteValue(ID, PHA::DIG::EnableAutoDisarmACQ, cbbAutoDisarmAcq[ID]->currentData().toString().toStdString())){
-            SendLogMsg(msg + "|OK.");
             cbbAutoDisarmAcq[ID]->setStyleSheet("");
           }else{
-            SendLogMsg(msg + "|Fail.");
             cbbAutoDisarmAcq[ID]->setStyleSheet("color:red;");
           }
         });
@@ -389,14 +381,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         SetupShortComboBox(cbbStatEvents[iDigi], PHA::DIG::EnableStatisticEvents);
         connect(cbbStatEvents[iDigi], &RComboBox::currentIndexChanged, this, [=](){
           if( !enableSignalSlot ) return;
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::EnableStatisticEvents.GetPara());
-          msg += " = " + cbbStatEvents[ID]->currentData().toString();
           if( digiManager->WriteValue(ID, PHA::DIG::EnableStatisticEvents, cbbStatEvents[ID]->currentData().toString().toStdString()) ){
-            SendLogMsg(msg + "|OK.");
             cbbStatEvents[ID]->setStyleSheet("");
           }else{
-            SendLogMsg(msg + "|Fail.");
             cbbStatEvents[ID]->setStyleSheet("color:red");
           }
         });
@@ -414,14 +401,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         SetupShortComboBox(cbbDataReduction[iDigi], PHA::DIG::EnableDataReduction);
         connect(cbbDataReduction[iDigi], &RComboBox::currentIndexChanged, this, [=](){
           if( !enableSignalSlot ) return;
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::EnableDataReduction.GetPara());
-          msg += " = " + cbbDataReduction[ID]->currentData().toString();
           if( digiManager->WriteValue(ID, PHA::DIG::EnableDataReduction, cbbDataReduction[ID]->currentData().toString().toStdString()) ){
-            SendLogMsg(msg + "|OK.");
             cbbDataReduction[ID]->setStyleSheet("");
           }else{
-            SendLogMsg(msg + "|Fail.");
             cbbDataReduction[ID]->setStyleSheet("color:red");
           }
         });
@@ -453,15 +435,10 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         connect(dsbBdVetoWidth[iDigi], &RSpinBox::returnPressed, this, [=](){
           if( !enableSignalSlot ) return;
           //printf("%s %d  %d \n", para.GetPara().c_str(), ch_index, spb->value());
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::BoardVetoWidth.GetPara());
-          msg += " = " + QString::number(dsbBdVetoWidth[iDigi]->value());
           if( digiManager->WriteValue(ID, PHA::DIG::BoardVetoWidth, std::to_string(dsbBdVetoWidth[iDigi]->value()), -1) ){
             dsbBdVetoWidth[ID]->setStyleSheet("");
-            SendLogMsg(msg + "|OK.");
           }else{
             dsbBdVetoWidth[ID]->setStyleSheet("color:red;");
-            SendLogMsg(msg + "|Fail.");
           }
         });
 
@@ -470,14 +447,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         SetupShortComboBox(cbbBdVetoPolarity[iDigi], PHA::DIG::BoardVetoPolarity);
         connect(cbbBdVetoPolarity[iDigi], &RComboBox::currentIndexChanged, this, [=](){
           if( !enableSignalSlot ) return;
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::BoardVetoPolarity.GetPara());
-          msg += " = " + cbbBdVetoPolarity[ID]->currentData().toString();
           if( digiManager->WriteValue(ID, PHA::DIG::BoardVetoPolarity, cbbBdVetoPolarity[ID]->currentData().toString().toStdString()) ){
-            SendLogMsg(msg + "|OK.");
             cbbBdVetoPolarity[ID]->setStyleSheet("");
           }else{
-            SendLogMsg(msg + "|Fail.");
             cbbBdVetoPolarity[ID]->setStyleSheet("color:red");
           }
         });
@@ -509,15 +481,10 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           double step = dsbVolatileClockOutDelay[ID]->singleStep();
           double value = dsbVolatileClockOutDelay[ID]->value();
           dsbVolatileClockOutDelay[ID]->setValue( (std::round(value/step) * step) );
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::VolatileClockOutDelay.GetPara());
-          msg += " = " + QString::number(dsbVolatileClockOutDelay[iDigi]->value());
           if( digiManager->WriteValue(ID, PHA::DIG::VolatileClockOutDelay, std::to_string(dsbVolatileClockOutDelay[ID]->value()), -1) ){
             dsbVolatileClockOutDelay[ID]->setStyleSheet("");
-            SendLogMsg(msg + "|OK.");
           }else{
             dsbVolatileClockOutDelay[ID]->setStyleSheet("color:red;");
-            SendLogMsg(msg + "|Fail.");
           }
         });
 
@@ -546,15 +513,10 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           double step = dsbClockOutDelay[ID]->singleStep();
           double value = dsbClockOutDelay[ID]->value();
           dsbClockOutDelay[ID]->setValue( (std::round(value/step) * step) );
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::PermanentClockOutDelay.GetPara());
-          msg += " = " + QString::number(dsbClockOutDelay[iDigi]->value());
           if( digiManager->WriteValue(ID, PHA::DIG::PermanentClockOutDelay, std::to_string(dsbClockOutDelay[ID]->value()), -1) ){
             dsbClockOutDelay[ID]->setStyleSheet("");
-            SendLogMsg(msg + "|OK.");
           }else{
             dsbClockOutDelay[ID]->setStyleSheet("color:red;");
-            SendLogMsg(msg + "|Fail.");
           }
         });
 
@@ -641,12 +603,15 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         testPulseLayout->addWidget(bnTestPulse, 4, 0, 1, 3);
         connect(bnTestPulse, &QPushButton::clicked, this, [=](){
 
-          SendLogMsg("Digi-" + QString::number(digiManager->GetSerialNumber(ID)) + "|Set Test Pulse to 1kHz, +1V, 3000 ns");
-
-          digiManager->WriteValue(ID, PHA::DIG::TestPulsePeriod, std::to_string(1e6));
-          digiManager->WriteValue(ID, PHA::DIG::TestPulseWidth, std::to_string(3000));
-          digiManager->WriteValue(ID, PHA::DIG::TestPulseLowLevel,  std::to_string(24700));
-          digiManager->WriteValue(ID, PHA::DIG::TestPulseHighLevel, std::to_string(45000));
+          { /// the change log reports the four writes together, with any that failed. P36,
+              /// master:13455f8. std::to_string(1e6) spelled the period "1000000.000000" into an
+              /// INTEGER register -- master's diff fixed that to the integer literal too.
+            Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID), "Set Test Pulse to 1 kHz, +1 V, 3000 ns");
+            digiManager->WriteValue(ID, PHA::DIG::TestPulsePeriod,    std::to_string(1000000));
+            digiManager->WriteValue(ID, PHA::DIG::TestPulseWidth,     std::to_string(3000));
+            digiManager->WriteValue(ID, PHA::DIG::TestPulseLowLevel,  std::to_string(24700));
+            digiManager->WriteValue(ID, PHA::DIG::TestPulseHighLevel, std::to_string(45000));
+          }
 
           enableSignalSlot = false;
 
@@ -771,12 +736,8 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
             if( ITLConnectStatus[iDigi][i] == 1 ) value = "ITLA";
             if( ITLConnectStatus[iDigi][i] == 2 ) value = "ITLB";
 
-            QString msg;
-            msg = "DIG:" + QString::number(digiManager->GetNChannels(ID)) + ",CH:" + QString::number(i) + "|" + QString::fromStdString(PHA::CH::ITLConnect.GetPara() ) + " = " + QString::fromStdString(value);
             if( digiManager->WriteValue(ID, PHA::CH::ITLConnect, value, i) ){
-              SendLogMsg(msg + "|OK.");
             }else{
-              SendLogMsg(msg + "|Fail.");
               digiManager->ReadValue(ID, PHA::CH::ITLConnect, i);
               chITLConnect[iDigi][i][0]->setStyleSheet("background-color : red;");
             }
@@ -803,12 +764,8 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
             if( ITLConnectStatus[iDigi][i] == 1 ) value = "ITLA";
             if( ITLConnectStatus[iDigi][i] == 2 ) value = "ITLB";
 
-            QString msg;
-            msg = "DIG:" + QString::number(digiManager->GetNChannels(ID)) + ",CH:" + QString::number(i) + "|" + QString::fromStdString(PHA::CH::ITLConnect.GetPara() ) + " = " + QString::fromStdString(value);
             if( digiManager->WriteValue(ID, PHA::CH::ITLConnect, value, i) ){
-              SendLogMsg(msg + "|OK.");
             }else{
-              SendLogMsg(msg + "|Fail.");
               digiManager->ReadValue(ID, PHA::CH::ITLConnect, i);
               chITLConnect[iDigi][i][1]->setStyleSheet("background-color : red;");
             }
@@ -842,16 +799,11 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           std::string value = leLVDSIOReg[iDigi]->text().toStdString();
           Reg para = PHA::DIG::LVDSIOReg;
 
-          QString msg;
-          msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-          msg += " = " + leLVDSIOReg[iDigi]->text();
           if( digiManager->WriteValue(ID, para, value)){
-            SendLogMsg(msg + "|OK.");
             leLVDSIOReg[iDigi]->setStyleSheet("");
             UpdatePanelFromMemory();
             UpdateOtherPanels();
           }else{
-            SendLogMsg(msg + "|Fail.");
             leLVDSIOReg[iDigi]->setStyleSheet("color:red;");
           }
         });
@@ -1147,18 +1099,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
 
         Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
         ID = cbIQDigi->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += " = " + cbBdAns->currentData().toString();
         if( digiManager->WriteValue(ID, para, value) ){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
-          SendLogMsg(msg + "|OK.");
           cbBdAns->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leBdSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           cbBdAns->setStyleSheet("color:red;");
         }
       });
@@ -1177,18 +1124,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
 
         Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
         ID = cbIQDigi->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += " = " + QString::number(sbBdSettingsWrite->value());
         if( digiManager->WriteValue(ID, para, std::to_string(sbBdSettingsWrite->value()))){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
-          SendLogMsg(msg + "|OK.");
           sbBdSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leBdSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           sbBdSettingsWrite->setStyleSheet("color:red;");
         }
       });
@@ -1203,18 +1145,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         std::string value = leBdSettingsWrite->text().toStdString();
         Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
         ID = cbIQDigi->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += " = " + QString::number(sbBdSettingsWrite->value());
         if( digiManager->WriteValue(ID, para, value)){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
-          SendLogMsg(msg + "|OK.");
           sbBdSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leBdSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           sbBdSettingsWrite->setStyleSheet("color:red;");
         }
       });
@@ -1272,19 +1209,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         Reg para = PHA::CH::AllSettings[cbChSettings->currentIndex()];
         ID = cbIQDigi->currentIndex();
         int ch_index = cbIQCh->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += ",CH:" + QString::number(ch_index);
-        msg += " = " + cbChSettingsWrite->currentData().toString();
         if( digiManager->WriteValue(ID, para, value, ch_index) ){
           leChSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para, ch_index)));
-          SendLogMsg(msg + "|OK.");
           cbChSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leChSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           cbChSettingsWrite->setStyleSheet("color:red;");
         }
       });
@@ -1307,19 +1238,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         if ( digiManager->GetFPGAType(ID) == DPPType::PSD) para = PSD::CH::AllSettings[cbChSettings->currentIndex()];
 
         int ch_index = cbIQCh->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += ",CH:" + QString::number(ch_index);
-        msg += " = " + QString::number(sbChSettingsWrite->value());
         if( digiManager->WriteValue(ID, para, std::to_string(sbChSettingsWrite->value()), ch_index)){
           leChSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para, ch_index)));
-          SendLogMsg(msg + "|OK.");
           sbChSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leChSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           sbChSettingsWrite->setStyleSheet("color:red;");
         }
       });
@@ -1334,18 +1259,13 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         Reg para = PHA::CH::AllSettings[cbChSettings->currentIndex()];
         ID = cbIQDigi->currentIndex();
         int ch_index = cbIQCh->currentIndex();
-        QString msg;
-        msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-        msg += " = " + QString::number(sbChSettingsWrite->value());
         if( digiManager->WriteValue(ID, para, value, ch_index)){
           leChSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para, ch_index)));
-          SendLogMsg(msg + "|OK.");
           sbChSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leChSettingsRead->setText("fail write value");
-          SendLogMsg(msg + "|Fail.");
           sbChSettingsWrite->setStyleSheet("color:red;");
         }
       });
@@ -1707,18 +1627,12 @@ void DigiSettingsPanel::SetupPHAChannels(unsigned short digiID){
       QString SixteenBaseValue = "0x" + QString::number(Utility::TenBase(leTriggerMask[ID][ch]->text().toStdString()), 16).toUpper();
       leTriggerMask[ID][ch]->setText(SixteenBaseValue);
 
-      QString msg;
-      msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::CH::ChannelsTriggerMask.GetPara()) ;
-      msg += ",CH:" + (index == -1 ? "All" : QString::number(index));
-      msg += " = " + SixteenBaseValue;
 
       if( digiManager->WriteValue(ID, PHA::CH::ChannelsTriggerMask, SixteenBaseValue.toStdString(), index)){
-        SendLogMsg(msg + "|OK.");
         leTriggerMask[ID][ch]->setStyleSheet("");
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        SendLogMsg(msg + "|Fail.");
         leTriggerMask[ID][ch]->setStyleSheet("color:red;");
       }
     });
@@ -2106,18 +2020,12 @@ void DigiSettingsPanel::SetupPSDChannels(unsigned short digiID){
       QString SixteenBaseValue = "0x" + QString::number(Utility::TenBase(leTriggerMask[ID][ch]->text().toStdString()), 16).toUpper();
       leTriggerMask[ID][ch]->setText(SixteenBaseValue);
 
-      QString msg;
-      msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::CH::ChannelsTriggerMask.GetPara()) ;
-      msg += ",CH:" + (index == -1 ? "All" : QString::number(index));
-      msg += " = " + SixteenBaseValue;
 
       if( digiManager->WriteValue(ID, PHA::CH::ChannelsTriggerMask, SixteenBaseValue.toStdString(), index)){
-        SendLogMsg(msg + "|OK.");
         leTriggerMask[ID][ch]->setStyleSheet("");
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        SendLogMsg(msg + "|Fail.");
         leTriggerMask[ID][ch]->setStyleSheet("color:red;");
       }
     });
@@ -2370,13 +2278,9 @@ void DigiSettingsPanel::onTriggerClick(int haha){
 
   QString kaka = QString::number(mask);
 
-  QString msg;
-  msg = "DIG:" + QString::number(digiManager->GetNChannels(iDig)) + ",CH:" + QString::number(ch) + "|" + QString::fromStdString(PHA::CH::ChannelsTriggerMask.GetPara() ) + " = 0x" + QString::number(mask,16);
 
   if( digiManager->WriteValue(iDig, PHA::CH::ChannelsTriggerMask, kaka.toStdString(), ch) ){
-    SendLogMsg(msg + "|OK.");
   }else{
-    SendLogMsg(msg + "|Fail.");
     digiManager->ReadValueFromCache(iDig, PHA::CH::ChannelsTriggerMask, ch);
   }
 
@@ -2557,18 +2461,24 @@ void DigiSettingsPanel::LoadSettings(){
   leSettingFile[ID]->setText(fileName);
   //TODO ==== check is the file valid;
 
+  /// The whole file is one change-log entry: LoadSettingsFromFile writes every line and then
+  /// re-reads memory, so the group's comparison lists exactly what the load moved. A file can
+  /// touch dozens of settings -- the summary goes on screen, the full list to the log file. P36.
+  Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID), "Load settings file " + fileName.toStdString());
   if( digiManager->GetDigitizer(ID) && digiManager->GetDigitizer(ID)->LoadSettingsFromFile(fileName.toStdString().c_str()) ){
-    SendLogMsg("Loaded settings file " + fileName + " for Digi-" + QString::number(digiManager->GetSerialNumber(ID)));
     UpdatePanelFromMemory();
     UpdateOtherPanels();
   }else{
-    SendLogMsg("Fail to Loaded settings file " + fileName + " for Digi-" + QString::number(digiManager->GetSerialNumber(ID)));
+    SendLogMsg("<font style=\"color:red;\">Fail to load settings file <b>" + fileName + "</b> for Digi-" + QString::number(digiManager->GetSerialNumber(ID)) + "</font>");
   }
 
 }
 
 void DigiSettingsPanel::SetDefaultSettings(){
-  SendLogMsg("Program Digitizer-" + QString::number(digiManager->GetSerialNumber(ID)) + " to default " + QString::fromStdString(digiManager->GetFPGAType(ID)));
+  /// The board re-reads itself inside RefreshSettings(), so the group's diff lists every setting
+  /// the program-to-default actually moved. P36.
+  Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID),
+      "Program Digitizer-" + std::to_string(digiManager->GetSerialNumber(ID)) + " to default " + digiManager->GetFPGAType(ID));
   digiManager->SendCommand(ID, "/cmd/Reset");
   RefreshSettings();
   emit UpdateOtherPanels();
@@ -2960,17 +2870,12 @@ void DigiSettingsPanel::SetStartSource(){
   }
 
   //printf("================ %s\n", value.c_str());
-  QString msg;
-  msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" +  QString::fromStdString(PHA::DIG::StartSource.GetPara());
-  msg += " = " + QString::fromStdString(value);
 
   if( digiManager->WriteValue(ID, PHA::DIG::StartSource, value) ){
-    SendLogMsg(msg + "|OK.");
     for( int i = 0; i < (int) PHA::DIG::StartSource.GetAnswers().size(); i++){
       ckbStartSource[ID][i]->setStyleSheet("");
     }
   }else{
-    SendLogMsg(msg + "|Fail.");
     for( int i = 0; i < (int) PHA::DIG::StartSource.GetAnswers().size(); i++){
       ckbStartSource[ID][i]->setStyleSheet("background-color : red");
     }
@@ -2992,18 +2897,12 @@ void DigiSettingsPanel::SetGlobalTriggerSource(){
   }
 
   //printf("================ %s\n", value.c_str());
-  QString msg;
-  msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(PHA::DIG::GlobalTriggerSource.GetPara());
-  msg += " = " + QString::fromStdString(value);
-  SendLogMsg(msg);
-
+  /// No log line here: the change log reports this write as old -> new, with OK or the reason.
   if( digiManager->WriteValue(ID, PHA::DIG::GlobalTriggerSource, value) ){
-    SendLogMsg(msg + "|OK.");
     for( int i = 0; i < (int) PHA::DIG::GlobalTriggerSource.GetAnswers().size(); i++){
       ckbGlbTrgSource[ID][i]->setStyleSheet("");
     }
   }else{
-    SendLogMsg(msg + "|Fail.");
     for( int i = 0; i < (int) PHA::DIG::GlobalTriggerSource.GetAnswers().size(); i++){
       ckbGlbTrgSource[ID][i]->setStyleSheet("background-color : red");
     }
@@ -3035,18 +2934,13 @@ void DigiSettingsPanel::SetupComboBox(RComboBox *&cbb, const Reg para, int ch_in
     int index = ( ch_index == -1 && isMaster ?  cbChPick[ID]->currentData().toInt() : ch_index);
     //int index = ch_index;
     //printf("%s %d  %s \n", para.GetPara().c_str(), index, cbb->currentData().toString().toStdString().c_str());
-    QString msg;
-    msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara());
-    if( para.GetType() == TYPE::CH ) msg += ",CH:" + (index == -1 ? "All" : QString::number(index));
-    if( para.GetType() == TYPE::VGA ) msg += ",VGA:" + QString::number(index);
-    msg += " = " + cbb->currentData().toString();
+    /// The old per-setting "|OK."/"|Fail." line lived here; the change log now carries the same
+    /// write as old -> new with the reason, from one place instead of every widget. P36.
     if( digiManager->WriteValue(ID, para, cbb->currentData().toString().toStdString(), index)){
-      SendLogMsg(msg + "|OK.");
       cbb->setStyleSheet("");
       UpdatePanelFromMemory();
       UpdateOtherPanels();
     }else{
-      SendLogMsg(msg + "|Fail.");
       cbb->setStyleSheet("color:red;");
     }
   });
@@ -3085,20 +2979,14 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
       spb->setValue( (std::round(value/step) * step) );
     }
     int index = ( ch_index == -1 && isMaster ?  cbChPick[ID]->currentData().toInt() : ch_index);
-    QString msg;
-    msg = "DIG:"+ QString::number(digiManager->GetSerialNumber(ID)) + "|" + QString::fromStdString(para.GetPara()) ;
-    if( para.GetType() == TYPE::CH ) msg += ",CH:" + (index == -1 ? "All" : QString::number(index));
-    msg += " = " + QString::number(spb->value());
 
     if( para.GetPara() == PHA::GROUP::InputDelay.GetPara() ){
 
       if( digiManager->WriteValue(ID, para, std::to_string((int)(spb->value()/8)), index)){
-        SendLogMsg(msg + "|OK.");
         spb->setStyleSheet("");
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        SendLogMsg(msg + "|Fail.");
         spb->setStyleSheet("color:red;");
       }
 
@@ -3109,12 +2997,10 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
       /// ValueString(), not to_string((int)...): master:6b5b8d4 (P33), see RSpinBox::ValueString.
       /// The InputDelay branch above keeps its own /8 tick conversion -- do not unify them.
       if( digiManager->WriteValue(ID, para, spb->ValueString(), index)){
-        SendLogMsg(msg + "|OK.");
         spb->setStyleSheet("");
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        SendLogMsg(msg + "|Fail.");
         spb->setStyleSheet("color:red;");
       }
     }
@@ -3512,12 +3398,16 @@ bool DigiSettingsPanel::CopyChannelSettings(int digiFrom, int chFrom, int digiTo
 
   if( !CheckDigitizersCanCopy() ) return false;
 
-  SendLogMsg("Copy Settings from DIG:" +  QString::number(digiManager->GetSerialNumber(digiFrom)) + ", CH:" +  QString::number(chFrom) + " ---> DIG:" + QString::number(digiManager->GetSerialNumber(digiTo)) + ", CH:" +  QString::number(chTo));
+  /// One change-log entry for the whole copy, with any parameter that failed and why. The
+  /// per-parameter "something wrong when copying" line is gone -- the failure is in the group,
+  /// so nothing is lost by removing it. P36, master:13455f8.
+  Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(digiTo),
+      "Copy CH:" + std::to_string(chFrom) + " -> CH:" + std::to_string(chTo)
+    + " from DIG:" + std::to_string(digiManager->GetSerialNumber(digiFrom)));
   for( int k = 0; k < (int) PHA::CH::AllSettings.size(); k ++){
     if( PHA::CH::AllSettings[k].ReadWrite() != RW::ReadWrite ) continue;
     std::string haha = digiManager->ReadValue(digiFrom, PHA::CH::AllSettings[k], chFrom);
     if( !digiManager->WriteValue(digiTo,  PHA::CH::AllSettings[k],  haha , chTo ) ){
-      SendLogMsg("something wrong when copying setting : " + QString::fromStdString( PHA::CH::AllSettings[k].GetPara())) ;
       return false;
       break;
     }
@@ -3531,14 +3421,16 @@ bool DigiSettingsPanel::CopyBoardSettings(){
 
   if( !CheckDigitizersCanCopy() ) return false;
 
-  SendLogMsg("Copy Settings from DIG:" +  QString::number(digiManager->GetSerialNumber(digiFromIndex)) + " to DIG:" +  QString::number(digiManager->GetSerialNumber(digiToIndex)));
+  /// One entry for the whole board copy (P36). The per-parameter failure line is removed --
+  /// the group reports the failures with their reasons.
+  Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(digiToIndex),
+      "Copy board settings from DIG:" + std::to_string(digiManager->GetSerialNumber(digiFromIndex)));
   for( int i = 0; i < (int)digiManager->GetNChannels(0); i++){  /// bound = the chkChTo creation loop
   if( chkChTo[i]->isChecked() ){
     //Copy setting
     for( int k = 0; k < (int) PHA::DIG::AllSettings.size(); k ++){
       if( PHA::DIG::AllSettings[k].ReadWrite() != RW::ReadWrite ) continue;
         if( ! digiManager->WriteValue(digiToIndex,  PHA::DIG::AllSettings[k],  digiManager->ReadValue(digiFromIndex, PHA::DIG::AllSettings[k])) ){
-          SendLogMsg("something wrong when copying setting : " + QString::fromStdString( PHA::DIG::AllSettings[k].GetPara())) ;
           return false;
           break;
         }

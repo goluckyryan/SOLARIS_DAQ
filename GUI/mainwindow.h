@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <QTabWidget>
 #include <QPlainTextEdit>
+#include <QFile>
 #include <qdebug.h>
 #include <QDateTime>
 #include <QScrollBar>
@@ -123,6 +124,21 @@ private:
   QPlainTextEdit * logInfo;
   void LogMsg(QString msg);
   bool logMsgHTMLMode = true;
+
+  /// Every LogMsg line is ALSO appended to expDataPath/Logs/Log_<time>.dat and flushed at once,
+  /// so a crash loses nothing and a run's log lives with the run. OpenLogFile() follows
+  /// expDataPath, so a new experiment gets its own file. master:13455f8 (P36) -- ours differs in
+  /// one respect: this branch wrote the log once, in the destructor, so a crash took the whole
+  /// session's record with it.
+  QFile * logFile = nullptr;
+  void OpenLogFile();
+  void CloseLogFile();
+  void LogToFileOnly(const QString & plainText);
+
+  /// Receives Digitizer2Gen::changeLogger: logs every setting change as old -> new. A group with
+  /// many changes shows a summary line on screen and puts the full list in the log file.
+  void LogSettingChanges(unsigned int serialNumber, const QString & title,
+                         const std::vector<SettingChange> & changes);
     
   //@----- buttons
   QPushButton * bnProgramSettings;

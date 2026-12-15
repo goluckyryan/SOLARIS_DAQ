@@ -96,6 +96,9 @@ Scope::Scope(DigiManager *digiManager, unsigned int nDigi, QMainWindow *parent) 
     int ch = cbScopeCh->currentIndex();
     ReadScopeSettings();
     int prevCh = oldCh;
+    /// One change-log entry for the switch: the restore plus the four settings the scope needs on
+    /// the new channel. P36, master:13455f8.
+    Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(iDigi), "Scope : change to ch-" + std::to_string(ch));
     RestoreSettings(false);
     if( digiManager->IsACQOn(iDigi)){
       digiManager->WriteValue(iDigi, PHA::CH::ChannelEnable, "False", prevCh);
@@ -112,6 +115,11 @@ Scope::Scope(DigiManager *digiManager, unsigned int nDigi, QMainWindow *parent) 
     if( !allowChange ) return;
     int iDigi = cbScopeDigi->currentIndex();
     if( !digiManager->GetDigitizer(iDigi) ) return;
+    /// The group must be opened BEFORE ProgramChannels and it is the ReadAllSettings() below that
+    /// makes its diff honest: ProgramChannels writes through the raw-string overload, which does
+    /// not touch settings memory, so the comparison only sees the new values once memory is
+    /// re-read from the board. Ends at the closing of this scope, after that re-read. P36.
+    Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(iDigi), "Scope : re-program channels to default");
     digiManager->GetDigitizer(iDigi)->ProgramChannels();
 
     /// ProgramChannels() writes through the raw-string WriteValue(const char *, ...) overload,
@@ -391,6 +399,7 @@ void Scope::ChangeDigitizer(){
   ReadScopeSettings();
 
   if( digiManager->IsACQOn(index) ){
+    Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(index), "Scope : change to this board");
     digiManager->WriteValue(index, PHA::CH::ChannelEnable, "False", -1);
     digiManager->WriteValue(index, PHA::CH::ChannelEnable, "True", cbScopeCh->currentIndex());
   }
@@ -652,25 +661,30 @@ void Scope::StartScope(){
     for( int ch2 = 0 ; ch2 < digiManager->GetNChannels(iDigi); ch2 ++){
       channelEnable[iDigi][ch2] = digiManager->ReadValue(iDigi, PHA::CH::ChannelEnable, ch2);
     }
-    digiManager->WriteValue(iDigi, PHA::CH::ChannelEnable, "False", -1);
+    { /// the scope's temporary settings, logged as ONE entry (before the start); StopScope puts
+      /// them back. Grouped per board, P36, master:13455f8.
+      Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(iDigi), "Scope start (temporary settings, restored at stop)");
 
-    if( iDigi == cbScopeDigi->currentIndex() ){
-      clockSource = digiManager->ReadValue(iDigi, PHA::DIG::ClockSource);
-      startSource = digiManager->ReadValue(iDigi, PHA::DIG::StartSource);
-      syncOutMode = digiManager->ReadValue(iDigi, PHA::DIG::SyncOutMode);
-      waveSaving =  digiManager->ReadValue(iDigi, PHA::CH::WaveSaving, ch);
-      waveTriggerSource = digiManager->ReadValue(iDigi, PHA::CH::WaveTriggerSource, ch);
-      oldDigi = iDigi;
-      oldCh = ch;
+      digiManager->WriteValue(iDigi, PHA::CH::ChannelEnable, "False", -1);
 
-      digiManager->WriteValue(iDigi, PHA::CH::ChannelEnable, "True", ch);
-      digiManager->WriteValue(iDigi, PHA::CH::WaveSaving, "Always", ch);
-      digiManager->WriteValue(iDigi, PHA::CH::WaveTriggerSource, "ChSelfTrigger", ch);
+      if( iDigi == cbScopeDigi->currentIndex() ){
+        clockSource = digiManager->ReadValue(iDigi, PHA::DIG::ClockSource);
+        startSource = digiManager->ReadValue(iDigi, PHA::DIG::StartSource);
+        syncOutMode = digiManager->ReadValue(iDigi, PHA::DIG::SyncOutMode);
+        waveSaving =  digiManager->ReadValue(iDigi, PHA::CH::WaveSaving, ch);
+        waveTriggerSource = digiManager->ReadValue(iDigi, PHA::CH::WaveTriggerSource, ch);
+        oldDigi = iDigi;
+        oldCh = ch;
 
-      digiManager->WriteValue(iDigi, PHA::DIG::ClockSource, "Internal");
-      digiManager->WriteValue(iDigi, PHA::DIG::StartSource, "SWcmd");
-      digiManager->WriteValue(iDigi, PHA::DIG::SyncOutMode, "Disabled");
+        digiManager->WriteValue(iDigi, PHA::CH::ChannelEnable, "True", ch);
+        digiManager->WriteValue(iDigi, PHA::CH::WaveSaving, "Always", ch);
+        digiManager->WriteValue(iDigi, PHA::CH::WaveTriggerSource, "ChSelfTrigger", ch);
 
+        digiManager->WriteValue(iDigi, PHA::DIG::ClockSource, "Internal");
+        digiManager->WriteValue(iDigi, PHA::DIG::StartSource, "SWcmd");
+        digiManager->WriteValue(iDigi, PHA::DIG::SyncOutMode, "Disabled");
+
+      }
     }
 
     /// drop the previous run's traces so the browser only ever shows this run. Safe here: the
@@ -680,6 +694,7 @@ void Scope::StartScope(){
     digiManager->StartACQ(iDigi, DataFormat::ALL, false);
 
     updateTraceThread->start();
+    scopeRunning = true;   /// StopScope() restores only if this is set -- see scope.h
 
     ScopeControlOnOff(false);
     emit TellSettingsPanelControlOnOff();
@@ -689,6 +704,13 @@ void Scope::StartScope(){
 }
 
 void Scope::StopScope(){
+
+  /// Only a RUNNING scope has anything to stop and restore. closeEvent() and the destructor call
+  /// this too, and without the guard they wrote the backup taken at the last scope start back to
+  /// the board -- e.g. WaveSaving and ChannelEnable of the scope channel, long after the user had
+  /// changed them elsewhere. Now that a change log exists (P36) the same defect is worse than a
+  /// stray write: it would also be logged as a change nobody asked for. master:13455f8.
+  if( !scopeRunning ) return;
 
   printf("%s\n", __func__);
 
@@ -704,6 +726,8 @@ void Scope::StopScope(){
       /// No readDataThread[i]->Stop()/wait() here as on master: DigiManager owns the read threads
       /// now, and StopACQ() joins them.
       digiManager->StopACQ(i);
+      /// the settings the scope borrowed, given back -- one entry per board. P36.
+      Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(i), "Scope stop (settings restored)");
       for( int ch2 = 0 ; ch2 < digiManager->GetNChannels(i); ch2 ++){
         digiManager->WriteValue(i, PHA::CH::ChannelEnable, channelEnable[i][ch2], ch2);
       }
@@ -713,6 +737,7 @@ void Scope::StopScope(){
     emit TellACQOnOff(false);
   }
 
+  scopeRunning = false;
   ScopeControlOnOff(true);
   emit TellSettingsPanelControlOnOff();
 

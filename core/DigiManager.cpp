@@ -219,9 +219,12 @@ std::string DigiManager::ReadValue(int d, const Reg& reg, int ch) {
     if (!client || !client->IsConnected()) return "";
     int nCh = GetNChannels(d);
     std::string val = client->ReadValue(d, reg.GetFullPara(ch, nCh));
-    // Store in dummy's cache so GetSettingValueFromMemory works
+    // Store in dummy's cache so GetSettingValueFromMemory works.
+    /// WriteValueImpl, not WriteValue: this is a READ. Going through the logging overload would
+    /// turn every panel refresh into a "change" line, and in broker mode the change log would
+    /// report the board to itself as having been reprogrammed. P36.
     if (digi[d] && !val.empty()) {
-      digi[d]->WriteValue(reg, val, ch); // WriteValue on dummy stores in memory (no hardware)
+      digi[d]->WriteValueImpl(reg, val, ch); // dummy object: stores in memory, no hardware
     }
     return val;
   }
@@ -243,14 +246,35 @@ bool DigiManager::WriteValue(int d, const Reg& reg, const std::string& value, in
   } else {
     if (!client || !client->IsConnected()) return false;
     int nCh = GetNChannels(d);
+    /// ------------------------------------------------------------- P36, the change log
+    /// In broker mode this process never touches the board, so there is no board write to hook:
+    /// the whole answer arrives right here as (requested, readback, RPC status). Reporting from
+    /// THIS point is what makes the log truthful; hooking Digitizer2Gen::WriteValue -- where
+    /// master hooks it, and where this branch's dummy object is also called -- would report the
+    /// cache write instead: the read-back as the "new value", ok=true from a store that cannot
+    /// fail, and every path write from the CLI missing entirely. update_from_master.md §3h.
+    ///
+    /// Order matters: ReportSettingChange reads the OLD value out of settings memory, so it must
+    /// run before the read-back is cached. Reverse them and every entry says "200 -> 200".
     bool ok = client->WriteValue(d, reg.GetFullPara(ch, nCh), value);
+    /// The reason, captured NOW. client->ReadValue() below runs ExtractValue(), which overwrites
+    /// lastError on its own failure -- read it after and a refused write would be reported with
+    /// whatever the read-back complained about, or with nothing at all.
+    const std::string writeError = ok ? std::string() : client->GetLastError();
     // Read back and cache — the hardware may adjust the value
     // For all-channel writes (ch=-1), read back from ch 0 (CAEN doesn't support wildcard reads)
+    std::string readback;
     if (digi[d]) {
       int readCh = (ch == -1 && reg.GetType() == TYPE::CH) ? 0 : ch;
-      std::string readback = client->ReadValue(d, reg.GetFullPara(readCh, nCh));
+      readback = client->ReadValue(d, reg.GetFullPara(readCh, nCh));
+    }
+    if (digi[d]) {
+      digi[d]->ReportSettingChange(reg, ch, value, readback, ok, writeError);
       if (!readback.empty()) {
-        digi[d]->WriteValue(reg, readback, ch); // store for all channels if ch=-1
+        /// WriteValueImpl: the change was already reported above from the RPC answer. Through
+        /// WriteValue this would log a second entry for the same write, with the read-back as
+        /// its "requested" value.
+        digi[d]->WriteValueImpl(reg, readback, ch); // store for all channels if ch=-1
       }
     }
     return ok;

@@ -140,6 +140,66 @@ wrapped in a `false` / `true` sandwich. Without it, populating a combo triggers 
 `returnPressed` does the write (`:3058-3062`). The style sheet is the state: `""` committed,
 `blue` edited-not-committed, `red` write failed, `orange` non-default.
 
+## 6. The change log
+
+Every setting change is logged with the old and the new value:
+
+```
+[12.15 16:04:47] Digi-32575 | ChThreshold, CH:5 : 200 -> 300 |OK.
+[12.15 16:04:47] Digi-32575 | WaveSaving, CH:All : (mixed) -> Always |OK.
+[12.15 16:04:47] Digi-32575 | EnergyFilterFlatTopT, CH:0 : 1000 -> 5000 |Fail: cannot be changed while acquisition is running
+```
+
+A write that changes nothing is **not** logged — otherwise every panel refresh buries the log. A
+failed write always is, in red, with the reason. The panels do not log single writes themselves any
+more; the widget keeps its colour cue (`""` committed, `red` failed) and the log carries the text.
+
+**Where it is hooked depends on the mode, and that is not an accident.** In standalone,
+`Digitizer2Gen::WriteValue(Reg, ...)` reads the old value from the cache, writes, reads the new one,
+and hands both to the static `Digitizer2Gen::changeLogger`. In **broker** mode that object is a
+local dummy: `DigiManager::WriteValue` sends the write over RPC and then calls the dummy purely to
+cache the read-back. Hooking only the dummy would report *that cache store* — the read-back string
+as the "new value", `ok = true` from a store that cannot fail, and nothing at all for a CLI write,
+which never reaches the `Reg` overload. So the broker branch calls
+`Digitizer2Gen::ReportSettingChange(reg, ch, requested, readback, ok, why)` instead, from the one
+place where all three are in hand, and every cache-only store goes through
+`Digitizer2Gen::WriteValueImpl` so it does not log. One consumer, both modes.
+(`update_from_master.md` §3h is the measurement behind this.)
+
+`MainWindow` installs the logger once, in its constructor, and marshals to the GUI thread. The
+command-line tools and the broker process leave it unset and pay nothing — no snapshot, no compare.
+
+**Many writes at once: `Digitizer2Gen::ChangeGroup`.** Loading a settings file, program-to-default,
+copy channel/board, reset, the Sync Helper, the scope's temporary settings and the `WaveSaving`
+forced at run start are each wrapped:
+
+```cpp
+Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID), "Load settings file setting_32575_PHA.dat");
+```
+
+While a group is open, single writes are not reported one by one. When it closes, the whole cache is
+compared with its state at the start and the differences — plus any failed writes, which are
+collected as they happen — are reported under the group's title. Because it compares the **cache**,
+it also catches writes made through the raw-string overload (`ProgramChannels`, a settings-file
+load), *as long as the cache is re-read* (`ReadAllSettings`) before the group closes; a group that
+ends while memory is still stale reports nothing, and says nothing about it. Up to 10 lines go on
+screen; a longer list goes to the log file with a one-line summary on screen. Groups nest: an inner
+one joins the outer.
+
+Channel indices with the same parameter and the same old → new merge into one line
+(`ChEnable, CH:1-63 : True -> False`, `WaveSaving, CH:All : ...`). Two consequences worth knowing:
+`SnapshotSettings()` is laid out **parameter-major** so a parameter's channels are adjacent (the
+storage is channel-major — reversing the loops silently stops all merging, which
+`check_setting_changelog` guards), and a wildcard whose channels disagree reports its old value as
+`(mixed)` rather than passing off one channel's value as all of them.
+
+**The log file.** Every log line is also appended to `<expDataPath>/Logs/Log_<date_time>.dat` and
+flushed at once, so a crash loses nothing. It used to be written once, from the widget's text, in
+`~MainWindow` — so a crash, a kill or a power loss took the entire session's record with it, which
+is precisely the evidence a change log exists to keep. The file opens as soon as the experiment
+folder is known (picking up everything logged before that), and a new experiment closes it and
+starts another in its own `Logs/`.
+
 ## Adding a new parameter
 
 1. Add a `Reg` to the right namespace in `DigiParameters.h` and **append** it to the matching
