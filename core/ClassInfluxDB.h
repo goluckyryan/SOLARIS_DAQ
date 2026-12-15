@@ -13,6 +13,11 @@ class InfluxDB{
     CURL * curl;
     CURLcode respond;
     long respondCode;
+    /// Body of the server's reply to the LAST request -- an error message, for a refused write.
+    /// A MEMBER, not a local: libcurl keeps CURLOPT_WRITEDATA between requests on one handle, so
+    /// three functions used to bind it to their own stack string and return. The next request that
+    /// did not rebind it (WriteData) appended the reply through the dead address. master:5eec417.
+    std::string respondStr;
 
     std::string databaseIP;
     std::string dataPoints;
@@ -64,7 +69,14 @@ class InfluxDB{
     void ClearDataPointsBuffer();
     void PrintDataPoints();
     void WriteData(std::string databaseName);
-    bool IsWriteOK() const {return (respond == CURLE_OK) ? true: false;}
+    /// The request went through AND the server accepted it (2xx). CURLE_OK alone only means an
+    /// HTTP exchange happened: a write refused with 400 (bad line), 401 (token) or 404 (no such
+    /// database) is CURLE_OK too. master:5eec417 (P28).
+    bool IsWriteOK() const {return respond == CURLE_OK && respondCode >= 200 && respondCode < 300;}
+    /// HTTP status of the last request; 0 = no answer. Lets a caller say WHY, not just that it failed.
+    long GetRespondCode() const {return respondCode;}
+    /// The server's own words about the last request, when it sent any.
+    std::string GetRespondBody() const {return respondStr;}
 
 };
 

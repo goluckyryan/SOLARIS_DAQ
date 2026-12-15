@@ -7,6 +7,7 @@ InfluxDB::InfluxDB(){
   curl = curl_easy_init();  
   databaseIP = "";
   respondCode = 0;
+  respond = CURLE_FAILED_INIT;   /// nothing sent yet: IsWriteOK() is false until a write succeeds
   dataPoints = "";
   headers = nullptr;
   influxVersionStr = "";
@@ -20,6 +21,7 @@ InfluxDB::InfluxDB(std::string url, bool verbose){
   if( verbose) curl_easy_setopt(curl, CURLOPT_VERBOSE, 1);
   SetURL(url);
   respondCode = 0;
+  respond = CURLE_FAILED_INIT;   /// nothing sent yet: IsWriteOK() is false until a write succeeds
   dataPoints = "";
   headers = nullptr;
   influxVersionStr = "";
@@ -62,9 +64,7 @@ std::string InfluxDB::CheckInfluxVersion(bool debug){
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
   curl_easy_setopt(curl, CURLOPT_HEADER, 1);
 
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallBack);
-  std::string respondStr;
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respondStr);
+  /// The reply lands in the respondStr MEMBER, bound by Execute() -- see the note there.
 
   Execute();
 
@@ -107,9 +107,7 @@ std::string InfluxDB::CheckDatabases(){
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(postFields.length()));
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
   
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallBack);
-  std::string respondStr;
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respondStr);
+  /// The reply lands in the respondStr MEMBER, bound by Execute() -- see the note there.
   
   Execute();
   
@@ -193,9 +191,7 @@ std::string InfluxDB::Query(std::string databaseName, std::string influxQL_query
   curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(postFields.length()));
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postFields.c_str());
 
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallBack);
-  std::string respondStr;
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respondStr);
+  /// The reply lands in the respondStr MEMBER, bound by Execute() -- see the note there.
   
   Execute();
   
@@ -236,11 +232,22 @@ void InfluxDB::PrintDataPoints(){
 }
 
 void InfluxDB::WriteData(std::string databaseName){
-  if( ! connectionOK ) return ;
-  if( influxVersion == 2 && token.empty() ) return;
+  /// Nothing sent -> mark it failed. Without this the early returns below leave `respond` holding
+  /// whatever the PREVIOUS request set, and CheckDatabases() runs immediately before WriteData()
+  /// on the GUI path (mainwindow.cpp:2842 -> :2847), so IsWriteOK() reported CURLE_OK for a write
+  /// that never happened. master:5eec417 (P28).
+  if( ! connectionOK || (influxVersion == 2 && token.empty()) ){
+    respond = CURLE_FAILED_INIT;
+    respondCode = 0;
+    return;
+  }
 
   // printf(" InfluxDB::%s \n", __func__);
-  if( dataPoints.length() == 0 ) return;
+  if( dataPoints.length() == 0 ){
+    respond = CURLE_FAILED_INIT;   /// same trap: an empty batch is not a successful write
+    respondCode = 0;
+    return;
+  }
   //printf("|%s|\n", (databaseIP + "write?db=" + databaseName).c_str());
   curl_easy_setopt(curl, CURLOPT_URL, (databaseIP + "write?db=" + databaseName).c_str());
   curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -267,6 +274,16 @@ void InfluxDB::Execute(){
   /// Without this, libcurl's DNS resolver can take the whole process down when it times out in a
   /// thread that is not the one that armed the alarm.
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+  /// Every request -- including writes -- sends the server's reply here. Set on EACH call, not in
+  /// the functions that read the reply: curl keeps options between requests on one handle, so a
+  /// request that did not set it wrote the reply through a pointer to another function's already
+  /// destroyed local std::string. WriteCallBack does ((std::string*)userp)->append(...), so a
+  /// refused write -- exactly the case in which there IS a body -- appended to freed stack memory.
+  /// master:5eec417 (P27).
+  respondStr.clear();
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallBack);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respondStr);
 
   try{
     respond = curl_easy_perform(curl);
