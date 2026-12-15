@@ -243,7 +243,7 @@ static bool TestAllChannelRegisters(Digitizer2Gen *digi) {
   int passCount = 0, failCount = 0, skipCount = 0;
 
   // Use runtime-adjusted settings from digitizer (not static definitions)
-  const std::vector<Reg> &chAllSettings = digi->GetChSettings(0);
+  const std::vector<Reg> &chAllSettings = digi->GetChSettingTable();
 
   // test on ch 0 and last channel
   int testChannels[] = {0, nCh - 1};
@@ -365,7 +365,7 @@ static bool TestWriteAllChannels(Digitizer2Gen *digi) {
   int passCount = 0, failCount = 0, skipCount = 0;
 
   // Use runtime-adjusted settings from digitizer
-  const std::vector<Reg> &chAllSettings = digi->GetChSettings(0);
+  const std::vector<Reg> &chAllSettings = digi->GetChSettingTable();
 
   for (size_t i = 0; i < chAllSettings.size(); i++) {
     const Reg &reg = chAllSettings[i];

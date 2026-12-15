@@ -58,11 +58,12 @@ struct SettingChange {
 /// group-state members below name it before the public section where it is used.
 struct SettingSnap {
   const Reg * reg;   /// the object whose value this is (per-channel copy for a CH parameter)
-  const Reg * proto; /// WHICH PARAMETER, for merging: chSettings[] is 64 separate copies of one
-                     /// table (P17's point), so `reg` differs per channel and cannot identify a
-                     /// parameter across channels. This points at chSettings[0][i] -- stable for a
-                     /// given parameter, and the same object master's single chSettingTable would
-                     /// have given. Board / VGA / LVDS / group entries use reg itself.
+  const Reg * proto; /// WHICH PARAMETER, for merging runs of adjacent channels. Since P17 landed
+                     /// this is always `reg` itself -- the channel table is shared, so one Reg
+                     /// object IS the parameter for all 64 channels. Kept because the merge reads
+                     /// it as "the parameter", and `reg` reads as "the thing whose value changed";
+                     /// if they ever diverge again (per-channel metadata comes back) the merge
+                     /// silently stops firing, and this field is where that is visible.
   int index;         /// channel / VGA / LVDS / group index; -1 for a board setting
   std::string value;
 };
@@ -135,7 +136,23 @@ class Digitizer2Gen {
     //all read and read/write settings
     std::string settingFileName;
     std::vector<Reg> boardSettings; 
-    std::vector<Reg> chSettings[MaxNumberOfChannel];
+    /// ONE table of channel-parameter METADATA, plus one VALUE per channel. P17, master:a744906.
+    ///
+    /// This used to be `std::vector<Reg> chSettings[MaxNumberOfChannel]` -- 64 full copies of the
+    /// table, each carrying its own Reg::value. Duplication was only the vehicle; the defect is
+    /// that the copies can DISAGREE, because AdjustParameterRanges() writes model-specific
+    /// min/max/step into the first nChannels of them only, so channels nChannels..63 keep
+    /// compile-time answers the board never gave. Nothing reads those today (enumerated, all 11
+    /// indexed sites are bounded by nChannels), which is why this stayed invisible: this VX2745
+    /// reports 64 = MaxNumberOfChannel, so the disagreeing range is empty. A board reporting fewer
+    /// channels would expose it, and a future reader indexing past nChannels gets a plausible
+    /// stale answer instead of a crash. Splitting metadata from value removes the possibility.
+    ///
+    /// chValue[] is sized to chSettingTable by SetChSettingTable() -- never assign one without the
+    /// other or the two indices stop meaning the same parameter.
+    std::vector<Reg> chSettingTable;
+    std::vector<std::string> chValue[MaxNumberOfChannel];
+    void SetChSettingTable(const std::vector<Reg> & table);
     std::vector<Reg> LVDSSettings[4];
     Reg VGASetting[4]; 
     Reg InputDelay[16];
@@ -328,7 +345,17 @@ class Digitizer2Gen {
     unsigned short GetTick2ns()     const {return tick2ns;}
     uint64_t       GetHandle()    const {return handle;}
 
-    const std::vector<Reg>& GetChSettings(int ch) const {return chSettings[ch];}
+    /// The single channel-parameter table. Named for what it is (a table, not a channel) so a
+    /// caller cannot ask for "channel N's table" and get a stale copy -- that request no longer
+    /// has a meaning to answer. Every former GetChSettings(ch) call site passes the literal 0.
+    const std::vector<Reg>& GetChSettingTable() const {return chSettingTable;}
+    /// The cached value of one channel parameter, or "" out of range. The bounded accessor so
+    /// callers outside this class do not re-derive the two-index guard every time.
+    std::string GetChValue(int ch, int index) const {
+      if( ch < 0 || ch >= MaxNumberOfChannel || index < 0 || index >= (int) chValue[ch].size() )
+        return std::string();
+      return chValue[ch][index];
+    }
     const std::vector<Reg>& GetBoardSettings() const {return boardSettings;}
     
     RingBuffer<HitSummary, RingBufferSize> ringBuffer[MaxNumberOfChannel];

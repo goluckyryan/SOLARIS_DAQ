@@ -56,7 +56,7 @@ void Digitizer2Gen::Initialization(){
   settingFileName = "";
 
   boardSettings = PHA::DIG::AllSettings;
-  for( int ch = 0; ch < MaxNumberOfChannel ; ch ++) chSettings[ch] = PHA::CH::AllSettings;
+  SetChSettingTable(PHA::CH::AllSettings);
   for( int index = 0 ; index < 4; index ++) {
     VGASetting[index] = PHA::VGA::VGAGain;
     LVDSSettings[index] = PHA::LVDS::AllSettings;
@@ -83,7 +83,7 @@ void Digitizer2Gen::SetDummy(unsigned int sn, unsigned short nCh, std::string fp
   // Rebuild settings arrays and maps for the correct FPGA type
   if( fpga == DPPType::PSD ){
     boardSettings = PSD::DIG::AllSettings;
-    for( int ch = 0; ch < nChannels; ch++ ) chSettings[ch] = PSD::CH::AllSettings;
+    SetChSettingTable(PSD::CH::AllSettings);
     for( int i = 0; i < 4; i++ ) {
       VGASetting[i] = PSD::VGA::VGAGain;
       LVDSSettings[i] = PSD::LVDS::AllSettings;
@@ -203,7 +203,7 @@ std::string Digitizer2Gen::ReadValue(const Reg para, int ch_index,  bool verbose
   /// All four indexed cases are bounded, not just CH. ch_index defaults to -1, and the VGA, LVDS
   /// and GROUP arrays are 4, 4 and 16 long -- far shorter than the channel counts that reach here.
   switch( para.GetType()){
-    case TYPE::CH  : if( ch_index >= 0 && ch_index < MaxNumberOfChannel && index < (int) chSettings[ch_index].size() ) chSettings[ch_index][index].SetValue(ans); break;
+    case TYPE::CH  : if( ch_index >= 0 && ch_index < MaxNumberOfChannel && index < (int) chValue[ch_index].size() ) chValue[ch_index][index] = ans; break;
     case TYPE::DIG : if( index < (int) boardSettings.size() ) boardSettings[index].SetValue(ans); break;
     case TYPE::VGA : if( ch_index >= 0 && ch_index < 4 ) VGASetting[ch_index].SetValue(ans); break;
     case TYPE::LVDS: if( ch_index >= 0 && ch_index < 4 && index < (int) LVDSSettings[ch_index].size() ) LVDSSettings[ch_index][index].SetValue(ans);break;
@@ -234,10 +234,11 @@ std::string Digitizer2Gen::ClampToRange(const char * parameter, std::string valu
   /// second, divergent way of finding a parameter, and it ran on every write.
   const bool isCh = strstr(parameter, "/ch/") != nullptr;
   const std::unordered_map<std::string, int> & map = isCh ? chMap : boardMap;
-  /// chSettings[0] is the template every channel's array is assigned from and is kept current,
-  /// so it is the right table to read RANGES from. (It says nothing about the stale copies on
-  /// channels >= nChannels -- that is P17, a separate defect.)
-  const std::vector<Reg> & settings = isCh ? chSettings[0] : boardSettings;
+  /// P17: this used to read chSettings[0], "the template every channel's array is assigned
+  /// from". Same ranges, one fewer indirection -- and the comment that justified index 0 is gone
+  /// because there is no longer a choice of index. §10c-4 asked for P17 and P31 to be reviewed
+  /// together for exactly this line; reviewed, and ClampToRange's behaviour is unchanged.
+  const std::vector<Reg> & settings = isCh ? chSettingTable : boardSettings;
 
   const int index = LookUp(map, parName);
   if( index < 0 || index >= (int) settings.size() ) return value;
@@ -451,11 +452,9 @@ const Reg * Digitizer2Gen::RegForPath(const char * parameter) const {
   }
   if( path.rfind("/ch/", 0) == 0 ){
     int i = LookUp(chMap, name);
-    /// chSettings[] is 64 copies of ONE table (P17's point). setinrun belongs to the PARAMETER, not
-    /// the channel, so index 0 is the table -- named explicitly so the choice is visible, not
-    /// accidental. Every channel copy carries the same flag because ReadSetInRunFlags() fills them
-    /// from the same table.
-    if( i >= 0 && i < (int) chSettings[0].size() ) return &chSettings[0][i];
+    /// setinrun belongs to the PARAMETER, not the channel, and since P17 there is exactly one
+    /// place for it to live. ReadSetInRunFlags() fills it from the device tree per parameter.
+    if( i >= 0 && i < (int) chSettingTable.size() ) return &chSettingTable[i];
     return nullptr;
   }
   if( path.rfind("/vga/", 0) == 0 )   return &VGASetting[0];
@@ -519,10 +518,9 @@ std::string Digitizer2Gen::MemoryValueText(const Reg & para, int ch_index){
 /// Read-only parameters (temperatures, counters) are left out: they move by themselves and would
 /// show up as changes nobody made.
 ///
-/// Ours differs from master's by the storage, not the intent: master added chSettingTable/chValue
-/// (P17) and iterates one table x 64 channels; here the tables are chSettings[ch][i], 64 copies of
-/// one vector. Same entries, different subscript. P17 has not landed on this branch (campaign
-/// step 14), so porting master's loop verbatim would not compile.
+/// Since P17 landed the channel half matches master's shape exactly: one chSettingTable for the
+/// metadata, chValue[ch][i] for the value. Before it this loop had to reach through 64 copies of
+/// the table, which is why the entry order needed care (below).
 std::vector<SettingSnap> Digitizer2Gen::SnapshotSettings(){
   std::vector<SettingSnap> snap;
   for( const Reg & r : boardSettings ){
@@ -539,23 +537,24 @@ std::vector<SettingSnap> Digitizer2Gen::SnapshotSettings(){
     if( InputDelay[i].ReadWrite() != RW::ReadOnly ) snap.push_back({ &InputDelay[i], &InputDelay[i], i, InputDelay[i].GetValue() });
   }
 
-  /// PARAMETER-major, channel-minor -- deliberately the opposite nesting from the chSettings[]
-  /// storage. The merge step below collapses runs of "same parameter, same old -> new, adjacent
-  /// indices" into CH:All / CH:1-3,7, and it can only do that if a parameter's channels sit next
-  /// to each other. Channel-major order put them nSettings apart, so a 64-channel change would
-  /// have logged 64 lines and "All" could never form. master gets this for free because its
-  /// chSettingTable is one vector indexed by channel inside.
+  /// PARAMETER-major, channel-minor. The merge step below collapses runs of "same parameter, same
+  /// old -> new, adjacent indices" into CH:All / CH:1-3,7, and it can ONLY do that if a
+  /// parameter's channels sit next to each other in the vector -- it walks forward comparing
+  /// `proto` and stops at the first mismatch, so an interleaved order silently produces 64 lines
+  /// instead of one while still reporting correct values. Nested this way deliberately, not the
+  /// way the arrays read. A green suite does not prove it; the negative control in
+  /// check_setting_changelog does.
   ///
-  /// The table is chSettings[0]'s; the VALUE comes from each channel's own copy. Bounded per
-  /// channel: every channel's vector is assigned from the same AllSettings, but a shorter one
-  /// must not be indexed past its end.
-  const int nSet = (int) chSettings[0].size();
+  /// One table now (P17), so the parameter and its per-channel value sit in different arrays:
+  /// chSettingTable[i] for the metadata, chValue[ch][i] for the value. Same position means the
+  /// same parameter, which is what SetChSettingTable() guarantees by sizing both together.
+  const int nSet = (int) chSettingTable.size();
   for( int i = 0; i < nSet; i++ ){
-    const Reg & proto = chSettings[0][i];
+    const Reg & proto = chSettingTable[i];
     if( proto.ReadWrite() == RW::ReadOnly ) continue;
     for( int ch = 0; ch < nChannels && ch < MaxNumberOfChannel; ch++ ){
-      if( i >= (int) chSettings[ch].size() ) continue;
-      snap.push_back({ &chSettings[ch][i], &proto, ch, chSettings[ch][i].GetValue() });
+      if( i >= (int) chValue[ch].size() ) continue;
+      snap.push_back({ &proto, &proto, ch, chValue[ch][i] });
     }
   }
   return snap;
@@ -656,8 +655,9 @@ void Digitizer2Gen::EndChangeGroup(){
     const Diff & first = diffs[i];
     std::vector<int> idx = { first.index };
     size_t j = i + 1;
-    /// proto, not reg: chSettings[] holds a separate Reg per channel, so `reg` is different for
-    /// every channel of the SAME parameter and the run would never form.
+    /// proto, not reg. They are the SAME object today (P17 made the table shared), but this field
+    /// reads as "the parameter" and reg as "the thing whose value changed". If per-channel
+    /// metadata ever returns, keying the merge on reg would silently stop every merge firing.
     while( first.index >= 0 && j < diffs.size() && diffs[j].proto == first.proto
            && diffs[j].oldV == first.oldV && diffs[j].newV == first.newV ){
       idx.push_back(diffs[j].index);
@@ -790,11 +790,11 @@ bool Digitizer2Gen::WriteValueImpl(const Reg para, std::string value, int ch_ind
       switch(para.GetType()){
         case TYPE::CH :{
           if( ch_index >= 0 ){
-            if( ch_index < MaxNumberOfChannel && index < (int) chSettings[ch_index].size() )
-              chSettings[ch_index][index].SetValue(value);
+            if( ch_index < MaxNumberOfChannel && index < (int) chValue[ch_index].size() )
+              chValue[ch_index][index] = value;
           }else{
             for( int ch = 0; ch < nChannels && ch < MaxNumberOfChannel; ch++ ){
-              if( index < (int) chSettings[ch].size() ) chSettings[ch][index].SetValue(value);
+              if( index < (int) chValue[ch].size() ) chValue[ch][index] = value;
             }
           }
 
@@ -849,10 +849,9 @@ bool Digitizer2Gen::IsSetInRun(const Reg &para) const {
   switch( para.GetType() ){
     case TYPE::CH : {
       const int i = LookUp(chMap, para.GetPara());
-      /// chSettings[] is MaxNumberOfChannel COPIES of one table (P17's point). setinrun is a
-      /// property of the parameter, not of the channel, so index 0 is the table and reading it
-      /// from any channel would do -- 0 is named so the choice is visible, not accidental.
-      return i >= 0 && i < (int) chSettings[0].size() && chSettings[0][i].IsSetInRun();
+      /// setinrun is a property of the PARAMETER, not of the channel. One table now (P17), so
+      /// there is no copy to choose from -- this used to read chSettings[0] and justify picking 0.
+      return i >= 0 && i < (int) chSettingTable.size() && chSettingTable[i].IsSetInRun();
     }
     case TYPE::DIG : {
       const int i = LookUp(boardMap, para.GetPara());
@@ -890,7 +889,7 @@ void Digitizer2Gen::ReadSetInRunFlags(){
     if( sir ) yes++; else no++;
   };
   for( auto & reg : boardSettings ) readFlag(reg, -1);
-  for( auto & reg : chSettings[0] ) readFlag(reg, 0);
+  for( auto & reg : chSettingTable ) readFlag(reg, 0);
   for( int i = 0; i < 4; i++ ){
     readFlag(VGASetting[i], i);
     for( auto & reg : LVDSSettings[i] ) readFlag(reg, i);
@@ -959,7 +958,7 @@ int Digitizer2Gen::OpenDigitizer(const char * url){
     printf("========== defining setting arrays for %s \n", FPGAType.c_str());
 
     boardSettings = PHA::DIG::AllSettings;
-    for( int ch = 0; ch < nChannels ; ch ++) chSettings[ch] = PHA::CH::AllSettings;
+    SetChSettingTable(PHA::CH::AllSettings);
     for( int index = 0 ; index < 4; index ++) {
       VGASetting[index] = PHA::VGA::VGAGain;
       LVDSSettings[index] = PHA::LVDS::AllSettings;
@@ -978,7 +977,7 @@ int Digitizer2Gen::OpenDigitizer(const char * url){
     printf("========== defining setting arrays for %s \n", FPGAType.c_str());
 
     boardSettings = PSD::DIG::AllSettings;
-    for( int ch = 0; ch < nChannels ; ch ++) chSettings[ch] = PSD::CH::AllSettings;
+    SetChSettingTable(PSD::CH::AllSettings);
     for( int index = 0 ; index < 4; index ++) {
       VGASetting[index] = PSD::VGA::VGAGain;
       LVDSSettings[index] = PSD::LVDS::AllSettings;
@@ -1030,6 +1029,19 @@ int Digitizer2Gen::CloseDigitizer(){
   return 0;
 }
 
+/// The ONE channel-parameter table, plus every channel's value slot. P17, master:a744906.
+///
+/// Assigning the table and sizing chValue[] are one operation deliberately: the two are indexed by
+/// the same position, so a table that is longer than a channel's value row silently re-pairs a
+/// parameter with another channel's value. All MaxNumberOfChannel rows are sized, not just
+/// nChannels -- the old code assigned only the first nChannels copies, which is exactly how
+/// channels nChannels..63 ended up holding compile-time answers the board never gave.
+void Digitizer2Gen::SetChSettingTable(const std::vector<Reg> & table){
+  chSettingTable = table;
+  for( int ch = 0; ch < MaxNumberOfChannel; ch++ )
+    chValue[ch].assign(chSettingTable.size(), "");
+}
+
 //########################################### Adjust parameter ranges for model/firmware
 void Digitizer2Gen::AdjustParameterRanges(){
 
@@ -1039,9 +1051,11 @@ void Digitizer2Gen::AdjustParameterRanges(){
   auto updateChParam = [&](const std::string & paraName, std::vector<std::pair<std::string,std::string>> newAnswers){
     if( chMap.find(paraName) == chMap.end() ) return;
     int idx = chMap[paraName];
-    for( int ch = 0; ch < nChannels; ch++ ){
-      chSettings[ch][idx].SetAnswers(newAnswers);
-    }
+    /// ONE write, not one per channel. This loop used to run ch < nChannels over 64 separate
+    /// copies, so the copies past nChannels kept the compile-time min/max/step: a range the board
+    /// never gave them, and the reason P17 exists. With one table the question cannot be asked.
+    if( idx >= 0 && idx < (int) chSettingTable.size() )
+      chSettingTable[idx].SetAnswers(newAnswers);
   };
 
   //========== VX2730 adjustments
@@ -1458,9 +1472,9 @@ void Digitizer2Gen::PrintStat(){
   printf("ch | Real Time[ns] | Dead Time[ns] | Live Time[ns] | Trigger |  Saved  | Rate[Hz] | Self Trig Rate [Hz] \n");
   for( int i = 0; i < nChannels; i++){
     //if( triggerCount[i] == 0 ) continue;
-    if( atoi(chSettings[i][0].GetValue().c_str()) == 0 ) continue;
+    if( atoi(GetChValue(i, 0).c_str()) == 0 ) continue;
     printf("%02d | %13lu | %13lu | %13lu | %7u | %7u | %8.3f | %d\n", 
-         i, realTime[i], deadTime[i], liveTime[i], triggerCount[i], savedEventCount[i], triggerCount[i]*1e9*1.0/realTime[i], atoi(chSettings[i][0].GetValue().c_str()));
+         i, realTime[i], deadTime[i], liveTime[i], triggerCount[i], savedEventCount[i], triggerCount[i]*1e9*1.0/realTime[i], atoi(GetChValue(i, 0).c_str()));
   }
 }
 
@@ -2134,11 +2148,11 @@ void Digitizer2Gen::PrintBoardSettings(){
 
 void Digitizer2Gen::PrintChannelSettings(unsigned short ch){
 
-  for( int i = 0; i < (int) chSettings[0].size(); i++){
-    if( chSettings[ch][i].ReadWrite() == RW::WriteOnly) continue;
-    printf("%-45s  %d  %s\n", chSettings[ch][i].GetFullPara(ch, nChannels).c_str(), 
-                              chSettings[ch][i].ReadWrite(),
-                              chSettings[ch][i].GetValue().c_str());
+  for( int i = 0; i < (int) chSettingTable.size(); i++){
+    if( chSettingTable[i].ReadWrite() == RW::WriteOnly) continue;
+    printf("%-45s  %d  %s\n", chSettingTable[i].GetFullPara(ch, nChannels).c_str(), 
+                              chSettingTable[i].ReadWrite(),
+                              GetChValue(ch, i).c_str());
   }
 }
 
@@ -2191,10 +2205,10 @@ void Digitizer2Gen::ReadAllSettings(){
   }
 
   for(int ch = 0; ch < nChannels ; ch++ ){
-    for( int i = 0; i < (int) chSettings[ch].size(); i++){
-      if( chSettings[ch][i].ReadWrite() == RW::WriteOnly) continue;
-      if( ModelName != "VX2730" && chSettings[ch][i].GetPara() == PSD::CH::ChGain.GetPara()) continue;
-      ReadValue(chSettings[ch][i], ch);
+    for( int i = 0; i < (int) chSettingTable.size(); i++){
+      if( chSettingTable[i].ReadWrite() == RW::WriteOnly) continue;
+      if( ModelName != "VX2730" && chSettingTable[i].GetPara() == PSD::CH::ChGain.GetPara()) continue;
+      ReadValue(chSettingTable[i], ch);
     }
   }
 
@@ -2300,22 +2314,22 @@ int Digitizer2Gen::SaveSettingsToFile(const char * saveFileName, bool setReadOnl
       }
     }
 
-    for( int i = 0; i < (int) chSettings[0].size(); i++){
+    for( int i = 0; i < (int) chSettingTable.size(); i++){
       for(int ch = 0; ch < nChannels ; ch++ ){
-        if( chSettings[ch][i].ReadWrite() == RW::WriteOnly) continue;
+        if( chSettingTable[i].ReadWrite() == RW::WriteOnly) continue;
         //--- exclude ChGain for non-VX2730 (not readable)
-        if( ModelName != "VX2730" && chSettings[ch][i].GetPara() == PSD::CH::ChGain.GetPara()) {
+        if( ModelName != "VX2730" && chSettingTable[i].GetPara() == PSD::CH::ChGain.GetPara()) {
           continue;
         }
         totCount ++;
-        if( chSettings[ch][i].GetValue() == "") {
-          printf("[%i] No value for %s , ch-%02d\n", i, chSettings[ch][i].GetPara().c_str(), ch);
+        if( GetChValue(ch, i) == "") {
+          printf("[%i] No value for %s , ch-%02d\n", i, chSettingTable[i].GetPara().c_str(), ch);
           continue;
         }
-        fprintf(saveFile, "%-45s!%d!%4d!%s\n", chSettings[ch][i].GetFullPara(ch, nChannels).c_str(), 
-                                               chSettings[ch][i].ReadWrite(),
+        fprintf(saveFile, "%-45s!%d!%4d!%s\n", chSettingTable[i].GetFullPara(ch, nChannels).c_str(), 
+                                               chSettingTable[i].ReadWrite(),
                                                ch*100 + i,
-                                               chSettings[ch][i].GetValue().c_str());
+                                               GetChValue(ch, i).c_str());
         count ++;
       }
     }
@@ -2415,8 +2429,8 @@ bool Digitizer2Gen::LoadSettingsFromFile(const char * loadFileName){
       }else if( id < 7000){ // channel
         int ch = id / 100;
         int index = id - ch * 100;
-        if( ch < nChannels && index >= 0 && index < (int) chSettings[ch].size() )
-          chSettings[ch][index].SetValue(value.c_str());
+        if( ch < nChannels && index >= 0 && index < (int) chValue[ch].size() )
+          chValue[ch][index] = value.c_str();
         //printf("-------id : %d, ch: %d, index : %d\n", id,  ch, index);
         //printf("%s|%d|%d|%s|\n", chSettings[ch][index].GetFullPara(ch).c_str(),
         //                         chSettings[ch][index].ReadWrite(), id,
@@ -2468,8 +2482,8 @@ std::string Digitizer2Gen::GetSettingValueFromMemory(const Reg para, unsigned in
     case TYPE::DIG:
       return ( index < (int) boardSettings.size() ) ? boardSettings[index].GetValue() : "invalid";
     case TYPE::CH:
-      if( ch >= MaxNumberOfChannel || index >= (int) chSettings[ch].size() ) return "invalid";
-      return chSettings[ch][index].GetValue();
+      if( ch >= MaxNumberOfChannel || index >= (int) chValue[ch].size() ) return "invalid";
+      return chValue[ch][index];
     case TYPE::VGA:
       return ( ch < 4 ) ? VGASetting[ch].GetValue() : "invalid";
     case TYPE::LVDS:
@@ -2490,8 +2504,8 @@ void Digitizer2Gen::DumpSettingsCache(std::vector<std::pair<std::string, std::st
     out.push_back({ boardSettings[i].GetFullPara(), boardSettings[i].GetValue() });
 
   for( int ch = 0; ch < nChannels && ch < MaxNumberOfChannel; ch++ )
-    for( int i = 0; i < (int) chSettings[ch].size(); i++ )
-      out.push_back({ chSettings[ch][i].GetFullPara(ch, nChannels), chSettings[ch][i].GetValue() });
+    for( int i = 0; i < (int) chSettingTable.size(); i++ )
+      out.push_back({ chSettingTable[i].GetFullPara(ch, nChannels), GetChValue(ch, i) });
 
   for( int i = 0; i < 4; i++ ){
     out.push_back({ VGASetting[i].GetFullPara(i), VGASetting[i].GetValue() });
@@ -2547,7 +2561,7 @@ bool Digitizer2Gen::SetSettingValueFromPath(const std::string & path, const std:
     int index = LookUp(chMap, name);
     if( index < 0 ) return false;
     for( int ch = lo; ch < hi && ch < MaxNumberOfChannel; ch++ )
-      if( index < (int) chSettings[ch].size() ) chSettings[ch][index].SetValue(value);
+      if( index < (int) chValue[ch].size() ) chValue[ch][index] = value;
     return true;
   }
   if( path.rfind("/lvds/", 0) == 0 ){
@@ -2582,10 +2596,10 @@ std::string Digitizer2Gen::GetBoardSettingByName(const std::string & name, bool 
 
 std::string Digitizer2Gen::GetChSettingByName(const std::string & name, int ch, bool * found) const {
   const int index = LookUp(chMap, name);
-  if( index < 0 || ch < 0 || ch >= MaxNumberOfChannel || index >= (int) chSettings[ch].size() ){
+  if( index < 0 || ch < 0 || ch >= MaxNumberOfChannel || index >= (int) chValue[ch].size() ){
     if( found ) *found = false;
     return "";
   }
   if( found ) *found = true;
-  return chSettings[ch][index].GetValue();
+  return chValue[ch][index];
 }
