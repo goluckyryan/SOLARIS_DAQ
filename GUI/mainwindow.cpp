@@ -134,7 +134,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
   solarisSetting = nullptr;
   scope = nullptr;
   digiSetting = nullptr;
-  singleSpectra = nullptr;
+  singleHistograms = nullptr;
   analyzer = nullptr;
 
   QWidget * mainLayoutWidget = new QWidget(this);
@@ -184,9 +184,9 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
     bnSyncHelper->setEnabled(false);
     connect(bnSyncHelper, &QPushButton::clicked, this, &MainWindow::OpenSyncHelper);
 
-    bnSingleSpectra = new QPushButton("Single Spectra", this);
-    bnSingleSpectra->setEnabled(false);
-    connect(bnSingleSpectra, &QPushButton::clicked, this, &MainWindow::OpenSingleSpectra);
+    bnSingleHistograms = new QPushButton("Single Spectra", this);
+    bnSingleHistograms->setEnabled(false);
+    connect(bnSingleHistograms, &QPushButton::clicked, this, &MainWindow::OpenSingleHistograms);
 
     bnAnalyzer = new QPushButton("Analyzer", this);
     bnAnalyzer->setEnabled(false);
@@ -205,7 +205,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
     layout1->addWidget(bnDigiSettings, 2, 1);
     layout1->addWidget(bnSOLSettings, 2, 2, 1, 2);
 
-    layout1->addWidget(bnSingleSpectra, 3, 0);
+    layout1->addWidget(bnSingleHistograms, 3, 0);
     layout1->addWidget(bnAnalyzer, 3, 1);
 
     layout1->setColumnStretch(0, 2);
@@ -398,9 +398,9 @@ MainWindow::~MainWindow(){
   remove(DAQLockFile);
 
   printf("-------- delete single spectra\n");
-  if( singleSpectra ){
-    delete singleSpectra;
-    singleSpectra = nullptr;
+  if( singleHistograms ){
+    delete singleHistograms;
+    singleHistograms = nullptr;
   }
 
   printf("-------- delete analyzer\n");
@@ -617,7 +617,7 @@ int MainWindow::StartACQ(){
   }
 
 
-  if( singleSpectra ) singleSpectra->startTimer();
+  if( singleHistograms ) singleHistograms->startTimer();
 
   if(chkSaveRun->isChecked() ){
     runStartDateTime = QDateTime::currentDateTime();
@@ -702,7 +702,7 @@ void MainWindow::StopACQ(){
     }
   }
 
-  if ( singleSpectra ) singleSpectra->stopTimer();
+  if ( singleHistograms ) singleHistograms->stopTimer();
 
   //=============== Stop digitizer
   for( int i = nDigi - 1; i >= 0; i--){
@@ -1018,8 +1018,8 @@ void MainWindow::OpenDigitizers(){
     cbDataFormat->setEnabled(true);
     bnOpenScalar->setEnabled(true);
 
-    singleSpectra = new SingleSpectra(digiManager, nDigi, rawDataPath, this);
-    bnSingleSpectra->setEnabled(true);
+    singleHistograms = new SingleHistograms(digiManager, nDigi, rawDataPath, this);
+    bnSingleHistograms->setEnabled(true);
 
     /// The online analyzer event-builds out of each board's in-process hitRing, which only the
     /// process holding the CAEN connection ever fills. In broker mode that is the daemon: every
@@ -1068,10 +1068,10 @@ void MainWindow::CloseDigitizers(bool closeRemote){
     CleanUpScalar();
   }
 
-  if( singleSpectra ){
-    singleSpectra->close();
-    delete singleSpectra;
-    singleSpectra = nullptr;
+  if( singleHistograms ){
+    singleHistograms->close();
+    delete singleHistograms;
+    singleHistograms = nullptr;
   }
   /// Before the digitizers go: the Analyzer's builder holds pointers into each board's hitRing, and
   /// its destructor joins both worker threads.
@@ -1143,7 +1143,7 @@ void MainWindow::CloseDigitizers(bool closeRemote){
   chkSaveRun->setEnabled(false);
   cbAutoRun->setEnabled(false);
   cbDataFormat->setEnabled(false);
-  bnSingleSpectra->setEnabled(false);
+  bnSingleHistograms->setEnabled(false);
   bnAnalyzer->setEnabled(false);
 
   bnProgramSettings->setEnabled(true);
@@ -1238,10 +1238,10 @@ void MainWindow::OpenScope(){
         }
         if( onOff){
           lbScalarACQStatus->setText("<font style=\"color: green;\"><b>ACQ On</b></font>");
-          if ( singleSpectra ) singleSpectra->startTimer();
+          if ( singleHistograms ) singleHistograms->startTimer();
         }else{
           lbScalarACQStatus->setText("<font style=\"color: red;\"><b>ACQ Off</b></font>");
-          if ( singleSpectra ) singleSpectra->stopTimer();
+          if ( singleHistograms ) singleHistograms->stopTimer();
         }
       });
 
@@ -2854,7 +2854,7 @@ void MainWindow::CreateDataSymbolicLink(){
 //*###################################################################### 
 //*###################################################################### Single Spectrum
 void MainWindow::OpenAnalyzer(){
-  /// Unlike OpenSingleSpectra, never construct here: the button is only enabled once
+  /// Unlike OpenSingleHistograms, never construct here: the button is only enabled once
   /// OpenDigitizers() has made one, so a null pointer means the boards are not ready --
   /// or that we are in broker mode, where there is deliberately no analyzer at all.
   if( analyzer == nullptr ) return;
@@ -2862,15 +2862,15 @@ void MainWindow::OpenAnalyzer(){
   analyzer->activateWindow();
 }
 
-void MainWindow::OpenSingleSpectra(){
+void MainWindow::OpenSingleHistograms(){
 
-  if( singleSpectra == nullptr ) {
-    singleSpectra = new SingleSpectra(digiManager, nDigi, rawDataPath);
-    singleSpectra->show();
+  if( singleHistograms == nullptr ) {
+    singleHistograms = new SingleHistograms(digiManager, nDigi, rawDataPath);
+    singleHistograms->show();
   }else{
-    singleSpectra->show();
-    singleSpectra->activateWindow();
-    singleSpectra->LoadSetting();
+    singleHistograms->show();
+    singleHistograms->activateWindow();
+    singleHistograms->LoadSetting();
   }
 }
 

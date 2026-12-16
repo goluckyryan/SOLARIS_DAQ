@@ -50,7 +50,7 @@
 /// emits stateChanged(int). This bench builds Qt 6.4.2, so connect through this alias to build
 /// on both. The two signals differ in argument type, so a slot reached this way must take no
 /// argument and read the box's state itself -- see the call sites in GUI/SOLARISpanel.cpp,
-/// GUI/digiSettingsPanel.cpp and GUI/SingleSpectra.cpp.
+/// GUI/digiSettingsPanel.cpp and GUI/SingleHistograms.cpp.
 /// Ported from master:b6d2103 2026-11-06; see DAQ:agent/update_from_master.md 2a.
 ///
 /// Guarded because this header is ALSO compiled without Qt: broker/Makefile:13 builds

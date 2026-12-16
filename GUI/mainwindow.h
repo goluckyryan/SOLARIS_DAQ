@@ -35,7 +35,7 @@
 #include "digiSettingsPanel.h"
 #include "scope.h"
 #include "SOLARISpanel.h"
-#include "SingleSpectra.h"
+#include "SingleHistograms.h"
 #include "Analyzer.h"
 
 const int chromeWindowID = -1; // disable capture screenshot
@@ -99,7 +99,7 @@ private slots:
   void resizeEvent(QResizeEvent * event);
   void RepositionScalar();
 
-  void OpenSingleSpectra();
+  void OpenSingleHistograms();
   void OpenAnalyzer();
 
   void WriteElog(QString htmlText, QString subject = "", QString category = "",  int runNumber = 0);
@@ -308,8 +308,8 @@ private:
 
   //@------ single spectra
 
-  QPushButton * bnSingleSpectra;
-  SingleSpectra * singleSpectra;
+  QPushButton * bnSingleHistograms;
+  SingleHistograms * singleHistograms;
 
   QPushButton * bnAnalyzer;
   Analyzer * analyzer;

@@ -1052,7 +1052,7 @@ static int ExecuteCommand(const std::string& line, BrokerClient& client, bool ec
   else if (cmd == "hist") {
     /// Energy histogram from the hit-summary stream the subscription thread already pushes into
     /// the client ring (PUB_HIT_SUMMARY). The server only publishes hits while ACQ is ON.
-    /// Drain semantics and the fresh-start cursor mirror SingleSpectra::FillHistograms(): the
+    /// Drain semantics and the fresh-start cursor mirror SingleHistograms::FillHistograms(): the
     /// cursor starts at the live ring end, so this measures the NEXT N seconds, not a backlog.
     if (tok.size() < 3) { printf("Usage: hist <digi> <ch|all> [seconds] [nbin] [xmax] [long|short]\n"); return 0; }
     if (!client.IsConnected()) { printf("Not connected to broker.\n"); return 0; }

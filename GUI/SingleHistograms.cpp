@@ -1,5 +1,6 @@
-#include "SingleSpectra.h"
+#include "SingleHistograms.h"
 
+#include <algorithm>   // std::min in SampleRates()
 #include <QValueAxis>
 #include <QElapsedTimer>
 #include <QGroupBox>
@@ -9,8 +10,8 @@
 #include <QRandomGenerator>
 #include <QScreen>
 
-SingleSpectra::SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QString rawDataPath, QMainWindow * parent) : QMainWindow(parent){
-  DebugPrint("%s", "SingleSpectra");
+SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi, QString rawDataPath, QMainWindow * parent) : QMainWindow(parent){
+  DebugPrint("%s", "SingleHistograms");
   this->digiManager = digiManager;
   this->nDigi = nDigi;
   this->settingPath = rawDataPath + "/HistogramSettings.txt";
@@ -139,7 +140,34 @@ SingleSpectra::SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QStr
 
     QPushButton * bnSaveButton = new QPushButton("Save Hist. Settings", this);
     ctrlLayout->addWidget(bnSaveButton, 1, 9, 1, 2);
-    connect(bnSaveButton, &QPushButton::clicked, this, &SingleSpectra::SaveSetting);
+    connect(bnSaveButton, &QPushButton::clicked, this, &SingleHistograms::SaveSetting);
+
+    //^---- the trailing averaging window for EVERY instantaneous rate in the app: the histogram
+    //^     "Total Entry [x.x Hz]" label and every gate label. One control, one value -- see
+    //^     SetRateTimeBase(). Longer window = smoother (1/sqrt N), at the cost of lag.
+    ctrlLayout->addWidget(new QLabel("Time average :", this), 2, 3);
+    cbRateBase = new RComboBox(this);
+    cbRateBase->setObjectName("cbRateBase");
+    cbRateBase->blockSignals(true);   // seeded below; the slot must not fire during construction
+    cbRateBase->addItem("1 s",   1000);
+    cbRateBase->addItem("2 s",   2000);
+    cbRateBase->addItem("5 s",   5000);
+    cbRateBase->addItem("10 s",  10000);
+    cbRateBase->addItem("30 s",  30000);
+    cbRateBase->addItem("1 min", 60000);
+    cbRateBase->addItem("5 min", 300000);
+    cbRateBase->blockSignals(false);
+    cbRateBase->setToolTip("Trailing averaging window for ALL instantaneous rates, shown as Hz: "
+                           "histogram stat labels and gate labels. Longer = smoother (1/sqrt N).");
+    ctrlLayout->addWidget(cbRateBase, 2, 4);
+    QLabel * lbRateHint = new QLabel("(the rate shown is a sliding window)", this);
+    lbRateHint->setStyleSheet("color:gray;");
+    ctrlLayout->addWidget(lbRateHint, 2, 5, 1, 3);
+    connect(cbRateBase, &RComboBox::currentIndexChanged, this, [=](int){
+      if( !isSignalSlotActive ) return;
+      SetRateTimeBase( cbRateBase->currentData().toInt() );
+    });
+    SetRateTimeBase(rateBaseMs);   /// seed the combo from the default so the two cannot disagree
 
   }
 
@@ -167,17 +195,29 @@ SingleSpectra::SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QStr
     for( unsigned int i = 0; i < nDigi; i++){
       for( int j = 0; j < digiManager->GetNChannels(i); j++){
         hist[i][j] = new Histogram1D("Digi-" + QString::number(digiManager->GetSerialNumber(i)) +", Ch-" +  QString::number(j), "Raw Energy [ch]", nBin, eMin, eMax);
+        /// The channel's name in the RateStore. Carries the SERIAL NUMBER, not just the index: a
+        /// key that is only "d0_ch5" cannot survive two different boards having been digitizer 0
+        /// during one session (close, reopen a different unit), and the monitor would plot the
+        /// previous board's history as a continuation. Same key master uses.
+        hist[i][j]->SetRateKey( QString("d%1_sn%2_ch%3").arg(i)
+                                 .arg(digiManager->GetSerialNumber(i)).arg(j) );
         if( digiManager->GetFPGAType(i) == DPPType::PSD ){
           hist[i][j]->AddDataList("Short Energy", Qt::green);
         }
-        connect(hist[i][j], &Histogram1D::AboutToRebin, this, &SingleSpectra::BeginHistogramEdit);
-        connect(hist[i][j], &Histogram1D::ReBinned,     this, &SingleSpectra::EndHistogramEdit);
+        connect(hist[i][j], &Histogram1D::AboutToRebin, this, &SingleHistograms::BeginHistogramEdit);
+        connect(hist[i][j], &Histogram1D::ReBinned,     this, &SingleHistograms::EndHistogramEdit);
+        /// A deleted gate's rate history must go with it, or the next gate that happens to reuse
+        /// the key inherits a stranger's history. GateId is never reused within a widget, so this
+        /// is belt-and-braces against a rebin/recreate -- cheap either way.
+        connect(hist[i][j], &Histogram1D::GateDeleted,  this, [this](const QString & k){
+          rateStore.Drop(k);
+        });
       }
       hist2D[i] = new Histogram2D("Digi-" + QString::number(digiManager->GetSerialNumber(i)), "Channel", "Raw Energy [ch]", digiManager->GetNChannels(i), 0, digiManager->GetNChannels(i), nBin, eMin, eMax);
       hist2D[i]->SetChannelMap(true, digiManager->GetNChannels(i) < 20  ? 1 : 4);
       hist2D[i]->Rebin(digiManager->GetNChannels(i), -0.5, digiManager->GetNChannels(i)+0.5, nBin, eMin, eMax);
-      connect(hist2D[i], &Histogram2D::AboutToRebin, this, &SingleSpectra::BeginHistogramEdit);
-      connect(hist2D[i], &Histogram2D::ReBinned,     this, &SingleSpectra::EndHistogramEdit);
+      connect(hist2D[i], &Histogram2D::AboutToRebin, this, &SingleHistograms::BeginHistogramEdit);
+      connect(hist2D[i], &Histogram2D::ReBinned,     this, &SingleHistograms::EndHistogramEdit);
     }
 
     BuildPanes();
@@ -221,24 +261,34 @@ SingleSpectra::SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QStr
   histWorker = new HistWorker(this);
   timer = new QTimer(this);
 
+  /// Rate sampling. Bounded by MaxNumberOf*, not nDigi: every other array here is fully sized and
+  /// the pane code indexes by combo position, which is only bounded by the maxima.
+  for( unsigned int i = 0; i < MaxNumberOfDigitizer; i++ )
+    for( int j = 0; j < MaxNumberOfChannel; j++ ) monitorSelected[i][j] = false;
+
+  sampleClock.start();     /// monotonic ms clock for the whole session (GUI thread)
+  sampleTimer = new QTimer(this);
+  sampleTimer->setTimerType(Qt::CoarseTimer);
+  connect(sampleTimer, &QTimer::timeout, this, &SingleHistograms::SampleRates);
+
   histWorker->moveToThread(workerThread);
 
   // this is another way
   // timer = new QTimer();
   // timer->moveToThread(workerThread);
-  // connect(this, &SingleSpectra::startWorkerTimer, timer, static_cast<void(QTimer::*)(int)>(&QTimer::start));
-  // connect(this, &SingleSpectra::stopWorkerTimer, timer, &QTimer::stop);
+  // connect(this, &SingleHistograms::startWorkerTimer, timer, static_cast<void(QTimer::*)(int)>(&QTimer::start));
+  // connect(this, &SingleHistograms::stopWorkerTimer, timer, &QTimer::stop);
 
   isFillingHistograms = false;
   connect(timer, &QTimer::timeout, histWorker, &HistWorker::FillHistograms);
-  connect( histWorker, &HistWorker::workDone, this, &SingleSpectra::ReplotHistograms);
+  connect( histWorker, &HistWorker::workDone, this, &SingleHistograms::ReplotHistograms);
 
   workerThread->start();
 
 }
 
-SingleSpectra::~SingleSpectra(){
-  DebugPrint("%s", "SingleSpectra");
+SingleHistograms::~SingleHistograms(){
+  DebugPrint("%s", "SingleHistograms");
 
   timer->stop();
 
@@ -259,8 +309,8 @@ SingleSpectra::~SingleSpectra(){
   }
 }
 
-void SingleSpectra::ClearInternalDataCount(){
-  DebugPrint("%s", "SingleSpectra");
+void SingleHistograms::ClearInternalDataCount(){
+  DebugPrint("%s", "SingleHistograms");
   for( unsigned int i = 0; i < nDigi; i++){
     for( int ch = 0; ch < digiManager->GetNChannels(i) ; ch++) {
       lastFilledIndex[i][ch] = digiManager->GetRingBuffer(i, ch).index();
@@ -273,7 +323,7 @@ void SingleSpectra::ClearInternalDataCount(){
 //^ widget. Every function here except AddCount1D/AddCount2D is GUI thread only, and the resize
 //^ ones additionally need the suspendFilling fence, because they reallocate under the worker.
 
-void SingleSpectra::ResizeCounts1D(int d, int ch){
+void SingleHistograms::ResizeCounts1D(int d, int ch){
   if( d < 0 || d >= (int)MaxNumberOfDigitizer || ch < 0 || ch >= MaxNumberOfChannel ) return;
   Histogram1D * w = hist[d][ch];
   if( w == nullptr ) return;
@@ -296,7 +346,7 @@ void SingleSpectra::ResizeCounts1D(int d, int ch){
   h.total.store(0); h.under.store(0); h.over.store(0);
 }
 
-void SingleSpectra::ResizeCounts2D(int d){
+void SingleHistograms::ResizeCounts2D(int d){
   if( d < 0 || d >= (int)MaxNumberOfDigitizer ) return;
   if( hist2D[d] == nullptr ) return;
 
@@ -312,7 +362,7 @@ void SingleSpectra::ResizeCounts2D(int d){
   h.total.store(0); h.out.store(0);
 }
 
-void SingleSpectra::ClearAllCounts(){
+void SingleHistograms::ClearAllCounts(){
   for( unsigned int i = 0; i < MaxNumberOfDigitizer; i++ ){
     for( int ch = 0; ch < MaxNumberOfChannel; ch++ ){
       H1Counts & h = c1[i][ch];
@@ -331,7 +381,7 @@ void SingleSpectra::ClearAllCounts(){
   }
 }
 
-void SingleSpectra::AddCount1D(int d, int ch, int series, double v){
+void SingleHistograms::AddCount1D(int d, int ch, int series, double v){
   H1Counts & h = c1[d][ch];
   if( series >= h.nSeries || !h.c[series] ) return;
 
@@ -349,7 +399,7 @@ void SingleSpectra::AddCount1D(int d, int ch, int series, double v){
   if( b >= 0 && b < h.nBin ) h.c[series][b].fetch_add(1, std::memory_order_relaxed);
 }
 
-void SingleSpectra::AddCount2D(int d, int ch, double e){
+void SingleHistograms::AddCount2D(int d, int ch, double e){
   H2Counts & h = c2[d];
   if( !h.c ) return;
   h.total.fetch_add(1, std::memory_order_relaxed);
@@ -361,7 +411,7 @@ void SingleSpectra::AddCount2D(int d, int ch, double e){
   h.c[(size_t)ix * h.g.ny + iy].fetch_add(1, std::memory_order_relaxed);
 }
 
-void SingleSpectra::PublishHist1D(int d, int ch){
+void SingleHistograms::PublishHist1D(int d, int ch){
   if( hist[d][ch] == nullptr ) return;
   H1Counts & h = c1[d][ch];
   if( h.nBin <= 0 ) return;
@@ -380,7 +430,7 @@ void SingleSpectra::PublishHist1D(int d, int ch){
   }
 }
 
-void SingleSpectra::PublishHist2D(int d){
+void SingleHistograms::PublishHist2D(int d){
   if( hist2D[d] == nullptr ) return;
   H2Counts & h = c2[d];
   if( !h.c ) return;
@@ -398,8 +448,8 @@ void SingleSpectra::PublishHist2D(int d){
 
 //^#======================================================== the split grid
 
-void SingleSpectra::BuildPanes(){
-  DebugPrint("%s", "SingleSpectra");
+void SingleHistograms::BuildPanes(){
+  DebugPrint("%s", "SingleHistograms");
 
   QFont smallFont = font();
   smallFont.setPointSize( qMax(7, smallFont.pointSize() - 1) );
@@ -463,7 +513,7 @@ void SingleSpectra::BuildPanes(){
   }
 }
 
-void SingleSpectra::RebuildChannelCombo(int p){
+void SingleHistograms::RebuildChannelCombo(int p){
   if( p < 0 || p >= MaxNumberOfPane ) return;
 
   bool oldFlag = isSignalSlotActive;
@@ -486,19 +536,19 @@ void SingleSpectra::RebuildChannelCombo(int p){
   isSignalSlotActive = oldFlag;
 }
 
-void SingleSpectra::WaitForFillToDrain(){
+void SingleHistograms::WaitForFillToDrain(){
   // suspendFilling must already be set; FillHistograms() then backs off at its next entry,
   // and also at its next channel -- see the loop conditions there.
   int guard = 0;
   while( isFillingHistograms && guard++ < 200 ) QThread::msleep(1);
 }
 
-void SingleSpectra::BeginHistogramEdit(){
+void SingleHistograms::BeginHistogramEdit(){
   suspendFilling = true;
   WaitForFillToDrain();
 }
 
-void SingleSpectra::EndHistogramEdit(){
+void SingleHistograms::EndHistogramEdit(){
 
   /// Re-sync the counters to the binning the widget has just moved to, before letting the worker
   /// back in. sender() identifies which plot rebinned -- the counters are per histogram, and one
@@ -515,7 +565,7 @@ void SingleSpectra::EndHistogramEdit(){
   suspendFilling = false;
 }
 
-void SingleSpectra::SetPaneSource(int p, int d, int ch){
+void SingleHistograms::SetPaneSource(int p, int d, int ch){
   if( p < 0 || p >= MaxNumberOfPane ) return;
 
   //---- normalise the request
@@ -594,7 +644,7 @@ void SingleSpectra::SetPaneSource(int p, int d, int ch){
   UpdateVisibilityFlags();
 }
 
-void SingleSpectra::PaneSelectionChanged(int p){
+void SingleHistograms::PaneSelectionChanged(int p){
   suspendFilling = true;
   WaitForFillToDrain();
 
@@ -607,8 +657,8 @@ void SingleSpectra::PaneSelectionChanged(int p){
   UpdateRefreshRate();
 }
 
-void SingleSpectra::ApplySplit(int rows, int cols, bool autoAssign){
-  DebugPrint("%s", "SingleSpectra");
+void SingleHistograms::ApplySplit(int rows, int cols, bool autoAssign){
+  DebugPrint("%s", "SingleHistograms");
 
   // clamp : cbSplit only offers sane values, a hand-edited settings file may not
   rows = qBound(1, rows, 4);
@@ -684,7 +734,7 @@ void SingleSpectra::ApplySplit(int rows, int cols, bool autoAssign){
   UpdateRefreshRate();
 }
 
-void SingleSpectra::RefreshComboEnables(){
+void SingleHistograms::RefreshComboEnables(){
   // same idea as Scope::ProbeChange() : grey out what another pane already shows
   int nPane = NumberOfPanes();
 
@@ -709,7 +759,7 @@ void SingleSpectra::RefreshComboEnables(){
   }
 }
 
-void SingleSpectra::UpdateVisibilityFlags(){
+void SingleHistograms::UpdateVisibilityFlags(){
   for( unsigned int i = 0; i < MaxNumberOfDigitizer; i++){
     hist2DVisibility[i] = false;
     for( int j = 0; j < MaxNumberOfChannel; j++) histVisibility[i][j] = false;
@@ -728,7 +778,7 @@ void SingleSpectra::UpdateVisibilityFlags(){
   }
 }
 
-void SingleSpectra::UpdateRefreshRate(){
+void SingleHistograms::UpdateRefreshRate(){
   int nPane = NumberOfPanes();
 
   int n1D = 0, n2D = 0;
@@ -758,7 +808,7 @@ void SingleSpectra::UpdateRefreshRate(){
   lbEffRefresh->setText( QString("Replot: %1 ms (%2 plot%3)").arg(effMs).arg(n1D + n2D).arg(n1D + n2D == 1 ? "" : "s") );
 }
 
-void SingleSpectra::FillHistograms(){
+void SingleHistograms::FillHistograms(){
 
   /// Atomic mirrors, not isVisible() and checkState(): this runs on the worker thread and QWidget
   /// accessors are not safe to call from one. The GUI writes them, see showEvent/hideEvent and
@@ -776,7 +826,7 @@ void SingleSpectra::FillHistograms(){
     isFillingHistograms = false;
     return;
   }
-  // printf("####################### SingleSpectra::%s\n", __func__);
+  // printf("####################### SingleHistograms::%s\n", __func__);
   // qDebug() << __func__ << "| thread:" << QThread::currentThreadId();
 
   long totalFilled = 0;
@@ -842,7 +892,109 @@ void SingleSpectra::FillHistograms(){
 
 }
 
-void SingleSpectra::ReplotHistograms(){
+/// Pump the RateStore from the worker atomics. GUI thread, driven by sampleTimer.
+///
+/// Why this reads c1[][] and not the widgets: the widget only ever sees a bin array at publish
+/// time, and a gate's rate derived from PUBLISHED bins is exact only at bin resolution and only for
+/// the last publish. The atomics are the worker's own running counters, so the total here is the
+/// same number the plot shows and the gate sum is over the same counts, without waiting for a
+/// repaint. Same source, one clock.
+///
+/// Mounted OR monitored: a channel that is not in a pane has nobody publishing it, but if the
+/// monitor window is watching it, its rate still has to be sampled or its trace goes flat.
+void SingleHistograms::SampleRates(){
+  if( !sampleClock.isValid() ) return;
+  const qint64 now = sampleClock.elapsed();
+
+  for( unsigned int i = 0; i < nDigi; i++ ){
+    /// Bounded by MaxNumberOfChannel, not just the board's answer: hist[]/c1[]/monitorSelected[] are
+    /// all [MaxNumberOfChannel] and nChannels is a bare atoi of what the board reports
+    /// (ClassDigitizer2Gen.cpp:940, no clamp). Master's SampleRates has the same shape and the same
+    /// exposure; its SetMonitorSelected DOES clamp, so the clamp is master's own convention here.
+    const int nCh = std::min(digiManager->GetNChannels(i), (int)MaxNumberOfChannel);
+    for( int j = 0; j < nCh; j++ ){
+      Histogram1D * w = hist[i][j];
+      if( !w ) continue;
+      if( !histVisibility[i][j].load(std::memory_order_relaxed) &&
+          !monitorSelected[i][j].load(std::memory_order_relaxed) ) continue;
+
+      H1Counts & h = c1[i][j];
+      if( h.nBin <= 0 || h.dx <= 0. ) continue;
+
+      /// keep one minute beyond the widest window anyone asks for, so a 5 min window still has its
+      /// left bracket after a long run
+      const int keepMs = rateBaseMs + 60000;
+      const QString sn = QString::number(digiManager->GetSerialNumber(i));
+
+      const QString key = w->RateKey();
+      const unsigned long tot = (unsigned long) h.total.load(std::memory_order_relaxed);
+      rateStore.Sample(key, now, tot, keepMs);
+      /// EVERY tick, not just at registration: SetMeta only decorates a key that already exists,
+      /// and Sample() is what creates it -- so a SetMeta made once at key-creation time does
+      /// nothing, and a key recreated after a Clear loses its label.
+      rateStore.SetMeta(key, i, j, QString("Digi-%1 ch-%2").arg(sn).arg(j));
+      w->SetDisplayRate( rateStore.Rate(key, rateBaseMs, rateTmp) ? rateTmp : -1.0 );
+
+      /// Gate sums, from the same atomics. Bin indices are derived from the widget's CURRENT
+      /// geometry (h.lo/h.dx are the counts' own, kept in step by ResizeCounts1D), so a rebin
+      /// cannot pair a gate with the old bin width.
+      for( int k = 0; k < w->GateCount(); k++ ){
+        int b0 = int( std::floor((w->GateLow(k)  - h.lo) / h.dx) );
+        int b1 = int( std::ceil ((w->GateHigh(k) - h.lo) / h.dx) ) - 1;
+        b0 = qBound(0, b0, h.nBin - 1);
+        b1 = qBound(0, b1, h.nBin - 1);
+        unsigned long sum = 0;
+        if( h.c[0] ) for( int b = b0; b <= b1; b++ ) sum += h.c[0][b].load(std::memory_order_relaxed);
+
+        const QString gk = w->GateKey(k);
+        rateStore.Sample(gk, now, sum, keepMs);
+        rateStore.SetMeta(gk, i, j, QString("Digi-%1 ch-%2  ·  %3").arg(sn).arg(j).arg(w->GateName(k)));
+        const bool got = rateStore.Rate(gk, rateBaseMs, rateTmp);
+        w->SetGateRate(k, got, rateTmp);
+      }
+    }
+  }
+}
+
+/// The ONE shared rate time base. Every instantaneous number in the app is computed over this
+/// window; the histogram labels and the gate labels pick it up on the next SampleRates() pass, so
+/// there is nothing else to push here -- which is also why the combo write-back guard matters: the
+/// settings load calls this, and re-entering the slot would re-save during a load.
+void SingleHistograms::SetRateTimeBase(int ms){
+  rateBaseMs = qBound(100, ms, 3600000);
+
+  bool oldFlag = isSignalSlotActive;
+  isSignalSlotActive = false;
+  if( cbRateBase ){
+    int index = cbRateBase->findData(rateBaseMs);
+    if( index >= 0 ) cbRateBase->setCurrentIndex(index);
+  }
+  isSignalSlotActive = oldFlag;
+}
+
+QString SingleHistograms::TotalRateKey(int d, int ch) const{
+  if( d < 0 || d >= (int)nDigi || ch < 0 || ch >= MaxNumberOfChannel ) return QString();
+  if( hist[d][ch] == nullptr ) return QString();
+  return hist[d][ch]->RateKey();
+}
+
+/// GUI-thread only. Snapping the fill cursor is what keeps a freshly watched channel from dumping
+/// a whole ring of backlog into the counters at once -- the first sample would then be a huge spike
+/// and the rate would read as nonsense for one window. Same fence the pane/rebin paths use.
+void SingleHistograms::SetMonitorSelected(int d, int ch, bool on){
+  if( d < 0 || d >= (int)nDigi ) return;
+  if( ch < 0 || ch >= std::min(digiManager->GetNChannels(d), (int)MaxNumberOfChannel) ) return;
+
+  if( on && !monitorSelected[d][ch].load(std::memory_order_relaxed) ){
+    suspendFilling = true;
+    WaitForFillToDrain();
+    lastFilledIndex[d][ch] = digiManager->GetRingBuffer(d, ch).index();
+    suspendFilling = false;
+  }
+  monitorSelected[d][ch].store(on, std::memory_order_relaxed);
+}
+
+void SingleHistograms::ReplotHistograms(){
 
   // qDebug() << __func__ << "| thread:" << QThread::currentThreadId();
 
@@ -874,20 +1026,21 @@ void SingleSpectra::ReplotHistograms(){
     }
   }
 
+
 }
 
-void SingleSpectra::showEvent(QShowEvent * event){
+void SingleHistograms::showEvent(QShowEvent * event){
   QMainWindow::showEvent(event);
   windowVisible = true;
 }
 
-void SingleSpectra::hideEvent(QHideEvent * event){
+void SingleHistograms::hideEvent(QHideEvent * event){
   QMainWindow::hideEvent(event);
   windowVisible = false;
 }
 
-void SingleSpectra::SaveSetting(){
-  DebugPrint("%s", "SingleSpectra");
+void SingleHistograms::SaveSetting(){
+  DebugPrint("%s", "SingleHistograms");
 
   QFile file(settingPath );
 
@@ -945,8 +1098,8 @@ void SingleSpectra::SaveSetting(){
 
 }
 
-void SingleSpectra::LoadSetting(){
-  DebugPrint("%s", "SingleSpectra");
+void SingleHistograms::LoadSetting(){
+  DebugPrint("%s", "SingleHistograms");
 
   QFile file(settingPath);
 
@@ -1058,7 +1211,7 @@ void SingleSpectra::LoadSetting(){
 
 }
 
-QVector<int> SingleSpectra::generateNonRepeatedCombination(int size) {
+QVector<int> SingleHistograms::generateNonRepeatedCombination(int size) {
   QVector<int> combination;
   for (int i = 0; i < size; ++i) combination.append(i);
 

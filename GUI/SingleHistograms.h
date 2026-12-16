@@ -11,6 +11,7 @@
 #include <QGroupBox>
 #include <QVector>
 #include <QRandomGenerator>
+#include <QElapsedTimer>
 
 #include <atomic>
 #include <memory>
@@ -23,6 +24,7 @@
 #include "CustomWidgets.h"
 #include "Histogram1D.h"
 #include "Histogram2D.h"
+#include "RateStore.h"
 
 class HistWorker; // Forward declaration
 
@@ -46,14 +48,33 @@ struct HistPane{
 
 //^====================================================
 //^====================================================
-class SingleSpectra : public QMainWindow{
+class SingleHistograms : public QMainWindow{
   Q_OBJECT
 
 public:
-  SingleSpectra(DigiManager * digiManager, unsigned int nDigi, QString rawDataPath, QMainWindow * parent = nullptr);
-  ~SingleSpectra();
+  SingleHistograms(DigiManager * digiManager, unsigned int nDigi, QString rawDataPath, QMainWindow * parent = nullptr);
+  ~SingleHistograms();
 
   void ClearInternalDataCount();
+
+  /// ------------------------------------------------------------ instantaneous rates (P21)
+  /// SingleHistograms is the ONE owner of the RateStore. The adopted Histogram1D/2D widgets carry the
+  /// display (TotalEntryLabel, gate labels) but never time anything themselves -- see the comment on
+  /// Histogram1D::SetDisplayRate. Until this class sampled the store, every rate control in the
+  /// widgets was live and silently did nothing (update_from_master.md 2t); SampleRates() is the
+  /// owner that was owed.
+  ///
+  /// Key of a channel's total-entry counter, or empty if there is no such histogram. Public so a
+  /// later consumer (the RateMonitor window, P22) can read the same key rather than invent one.
+  QString TotalRateKey(int d, int ch) const;
+  /// Mark a channel as watched by something OUTSIDE the pane grid, so its rate is sampled even
+  /// when it is not mounted. GUI-thread only: it snaps the fill cursor. The monitor window is the
+  /// only caller today; without a monitor the flag stays false everywhere and behaviour is exactly
+  /// "sample what is mounted".
+  void SetMonitorSelected(int d, int ch, bool on);
+  /// The trailing averaging window for EVERY instantaneous number in the app.
+  void SetRateTimeBase(int ms);
+  int  RateTimeBase() const { return rateBaseMs; }
   // void SetFillHistograms(bool onOff) { fillHistograms = onOff;}
   // bool IsFillHistograms() const {return fillHistograms;}
 
@@ -82,12 +103,26 @@ public slots:
     WaitForFillToDrain();
     ClearInternalDataCount();
     suspendFilling = false;
+    /// One DAQ run == one time zero. The sampling clock restarts AND the store's histories are
+    /// wiped, and BOTH are needed: elapsed() goes back to 0 while the stored pairs still carry the
+    /// previous run's larger tMs, so without ResetHistory the next Sample() appends a point EARLIER
+    /// than its own history -- the prune window goes negative and Rate() computes a negative dt
+    /// (it returns false, so the symptom is a rate that has quietly stopped, not a wrong number).
+    ///
+    /// Master's comment on this pair says the counters "were zeroed by the matching stopTimer".
+    /// They are not -- its stopTimer calls ClearInternalDataCount(), which only syncs
+    /// lastFilledIndex, byte-identical to ours. ResetHistory() is what makes it correct, so it is
+    /// ported and the reasoning is restated here rather than copied.
+    sampleClock.restart();
+    rateStore.ResetHistory();
     timer->start(maxFillTimeinMilliSec);
+    sampleTimer->start(maxFillTimeinMilliSec);
     // emit startWorkerTimer(maxFillTimeinMilliSec);
   }
   void stopTimer(){
     // printf("timer stop\n");
     timer->stop();
+    sampleTimer->stop();
     // emit stopWorkerTimer();
     isFillingHistograms = false; // this will also break the FillHistogram do-loop
     ClearInternalDataCount();
@@ -136,6 +171,26 @@ private:
   H1Counts c1[MaxNumberOfDigitizer][MaxNumberOfChannel];
   H2Counts c2[MaxNumberOfDigitizer];
   std::vector<uint32_t> scratch;   ///< GUI thread only
+
+  /// Pump the RateStore from the worker atomics: a channel's total and its live 1D gate sums, for
+  /// every channel that is MOUNTED or MONITORED. Runs on the GUI thread from the fill clock, not
+  /// from the replot clock -- see the call site in ReplotHistograms/FillHistograms for why.
+  void SampleRates();
+
+  /// RateStore keys are "<d>_<sn>_<ch>"; gate keys append "/g<id>". Created by Sample(), so a key
+  /// with no sample yet simply has no history and Rate() returns false -- which is what keeps the
+  /// label showing a bare count instead of "0 Hz" before the first sample lands.
+  RateStore rateStore;
+  /// scratch for Rate()'s out-param. Member, not local: SampleRates() runs every fill tick and
+  /// the value never escapes the call, so there is no reason to construct one per gate per tick.
+  /// NOT shared with the worker -- SampleRates() is GUI thread only.
+  double rateTmp = 0.;
+  int rateBaseMs = 1000;
+  /// monotonic ms clock for sampling (GUI thread, started in the ctor, restarted at run start)
+  QElapsedTimer sampleClock;
+  /// channels watched by something outside the pane grid (the RateMonitor window). Written on the
+  /// GUI thread, read by the fill worker -- atomic for the same reason histVisibility is.
+  std::atomic<bool> monitorSelected[MaxNumberOfDigitizer][MaxNumberOfChannel];
 
   void ResizeCounts1D(int d, int ch);   ///< (re)size from the widget's binning and zero
   void ResizeCounts2D(int d);
@@ -188,7 +243,20 @@ private:
 
   QThread * workerThread;
   HistWorker * histWorker;
+  RComboBox * cbRateBase = nullptr;   ///< the ONE rate window, see SetRateTimeBase()
   QTimer * timer;
+  /// GUI-thread clock for rate sampling. Deliberately SEPARATE from both other clocks:
+  ///   * not on `timer` -- that drives the fill WORKER (histWorker was moveToThread'd), and
+  ///     SampleRates() touches RateStore (QVector, not thread-safe) and SetDisplayRate() (a
+  ///     QWidget). That is the same worker-thread QString race the adopted widgets were patched
+  ///     for once already (update_from_master.md 9k).
+  ///   * not from ReplotHistograms() -- master samples on its replot tick and CAN, because its
+  ///     replot period is a timer. Ours is throttled by replotDivider inside a workDone handler,
+  ///     so a user picking a 5 s refresh would sample every 5 s and a 1 s rate window would never
+  ///     get its second point: the label would silently stop showing a rate. Sampling must not
+  ///     ride the repaint cadence.
+  /// Started and stopped with the fill timer, so no sampling happens while nothing is filling.
+  QTimer * sampleTimer;
 
 protected:
   /// Keep windowVisible in step without the worker having to call isVisible() itself.
@@ -201,7 +269,7 @@ protected:
 class HistWorker : public QObject{
   Q_OBJECT
 public:
-  HistWorker(SingleSpectra * parent): SS(parent){}
+  HistWorker(SingleHistograms * parent): SS(parent){}
 
 public slots:
   void FillHistograms(){
@@ -213,7 +281,7 @@ signals:
   void workDone();
 
 private:
-  SingleSpectra * SS;
+  SingleHistograms * SS;
 };
 
 #endif
