@@ -1,4 +1,6 @@
 #include "SingleHistograms.h"
+#include "RateMonitor.h"      // P22
+#include "ClassInfluxDB.h"   // P22: SetInflux forwards MainWindow's singleton
 
 #include <algorithm>   // std::min in SampleRates()
 #include <QValueAxis>
@@ -167,6 +169,25 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
       if( !isSignalSlotActive ) return;
       SetRateTimeBase( cbRateBase->currentData().toInt() );
     });
+
+    //^---- the companion rate window (P22). Created LAZILY on first click and only raised after
+    //^     that, so a session that never opens it pays nothing: no second QCustomPlot, no timer.
+    //^     Same row footprint as "Save Hist. Settings" so the two buttons align.
+    QPushButton * bnRateMonitor = new QPushButton("Rate Monitor", this);
+    bnRateMonitor->setObjectName("bnRateMonitor");
+    ctrlLayout->addWidget(bnRateMonitor, 2, 0, 1, 2);
+    connect(bnRateMonitor, &QPushButton::clicked, this, [=](){
+      if( rateMonitor == nullptr ){
+        rateMonitor = new RateMonitor(digiManager, nDigi, this);
+        rateMonitor->SetInflux( influx, influxDatabase, influxOut );
+        /// Created AFTER the run already started: join it now. Without this the window opens blank
+        /// and stays blank until the next Start, because its DAQ gate is closed.
+        if( acqRunning ) rateMonitor->DAQStarted();
+      }
+      rateMonitor->show();
+      rateMonitor->raise();
+      rateMonitor->activateWindow();
+    });
     SetRateTimeBase(rateBaseMs);   /// seed the combo from the default so the two cannot disagree
 
   }
@@ -209,8 +230,23 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
         /// A deleted gate's rate history must go with it, or the next gate that happens to reuse
         /// the key inherits a stranger's history. GateId is never reused within a widget, so this
         /// is belt-and-braces against a rebin/recreate -- cheap either way.
+        /// The gate signals announce EXISTENCE, which is what the monitor's picker lists. Step 17
+        /// ported only GateDeleted (enough for a store that nothing else read); with the monitor in,
+        /// a gate that is CREATED or RENAMED must also reach the store, or the picker cannot list a
+        /// gate until the DAQ happens to sample it -- and Register() is what makes the key exist.
+        /// master's set, verbatim, with digiManager for digi[].
         connect(hist[i][j], &Histogram1D::GateDeleted,  this, [this](const QString & k){
           rateStore.Drop(k);
+          if( rateMonitor ) rateMonitor->RefreshStorePicker();
+        });
+        connect(hist[i][j], &Histogram1D::GateCreated,  this, [=](const QString & k, const QString & name){
+          rateStore.Register(k);
+          rateStore.SetMeta(k, i, j, QString("Digi-%1 ch-%2  ·  %3").arg(digiManager->GetSerialNumber(i)).arg(j).arg(name));
+          if( rateMonitor ) rateMonitor->RefreshStorePicker();
+        });
+        connect(hist[i][j], &Histogram1D::GateRenamed,  this, [=](const QString & k, const QString & name){
+          rateStore.SetMeta(k, i, j, QString("Digi-%1 ch-%2  ·  %3").arg(digiManager->GetSerialNumber(i)).arg(j).arg(name));
+          if( rateMonitor ) rateMonitor->RefreshStorePicker();
         });
       }
       hist2D[i] = new Histogram2D("Digi-" + QString::number(digiManager->GetSerialNumber(i)), "Channel", "Raw Energy [ch]", digiManager->GetNChannels(i), 0, digiManager->GetNChannels(i), nBin, eMin, eMax);
@@ -291,6 +327,17 @@ SingleHistograms::~SingleHistograms(){
   DebugPrint("%s", "SingleHistograms");
 
   timer->stop();
+  sampleTimer->stop();
+
+  /// BEFORE anything else: RateMonitor holds a raw `ss` back-pointer and its own timer calls
+  /// ss->SampleRates(). Deleting it last would leave a window that can tick into a half-dead
+  /// owner -- and a QWidget with Qt::Window flags is not parented here, so it would not be
+  /// cleaned up by the parent chain either.
+  if( rateMonitor ){
+    rateMonitor->close();
+    delete rateMonitor;
+    rateMonitor = nullptr;
+  }
 
   if( workerThread->isRunning() ){
     workerThread->quit();
@@ -852,8 +899,21 @@ void SingleHistograms::FillHistograms(){
       /// lastFilledIndex is deliberately left behind for a skipped channel. That is what makes the
       /// lap check below jump straight to recent data when the plot comes back, so a newly shown
       /// pane starts with up to a ring of history rather than empty.
+      /// "mounted OR monitored", and the second half arrived with P22. Step 17 ported only the
+      /// first two terms -- harmless then, since nothing could set monitorSelected -- and the
+      /// monitor is what makes the third load-bearing: SetMonitorSelected() exists precisely so a
+      /// traced channel that is NOT in a pane still drains, and without this clause the counters
+      /// stay empty and its trace is a flat line.
+      ///
+      /// The flat line is only VISIBLE when no 2D overview is mounted: hist2DVisibility[ID] covers
+      /// every channel of a board whose overview is on screen, so with a pane set to "All Ch" the
+      /// middle term already fills everything and this clause is never the reason. That ordering is
+      /// why the test unmounts the overview first -- see the comment on UnmountOverview() in
+      /// tests/check_rate_monitor.cpp, and note that a first version of that test left the overview
+      /// mounted and PASSED WITH THIS CLAUSE DELETED.
       if( !histVisibility[ID][ch].load(std::memory_order_relaxed) &&
-          !hist2DVisibility[ID].load(std::memory_order_relaxed) ) continue;
+          !hist2DVisibility[ID].load(std::memory_order_relaxed) &&
+          !monitorSelected[ID][ch].load(std::memory_order_relaxed) ) continue;
 
       long absIndex = digiManager->GetRingBuffer(ID, ch).index();
       long gap = absIndex - lastFilledIndex[ID][ch];
@@ -970,6 +1030,74 @@ void SingleHistograms::SetRateTimeBase(int ms){
     if( index >= 0 ) cbRateBase->setCurrentIndex(index);
   }
   isSignalSlotActive = oldFlag;
+
+  /// The monitor's combo is the SECOND FACE of this one value (master's phrase). Dropped in step
+  /// 17 because no monitor existed to receive it; restored with P22. Without this line the two
+  /// windows silently disagree: the main window says "1 s", the monitor plots on its own 5 s, and
+  /// the numbers on screen are not the same measurement.
+  if( rateMonitor ) rateMonitor->SetTimeBase(rateBaseMs, false);   // do not echo back
+}
+
+void SingleHistograms::startTimer(){
+  /// Sync the fill cursor before the timer runs, same reasoning as the chkIsFillHistogram
+  /// connection: everything the ring collected since the last sync (previous-run tail, or the
+  /// whole backlog of a run during which filling was off) would otherwise be replayed into
+  /// the plots as one sudden burst on the first pass.
+  suspendFilling = true;
+  WaitForFillToDrain();
+  ClearInternalDataCount();
+  suspendFilling = false;
+  /// One DAQ run == one time zero. The sampling clock restarts AND the store's histories are
+  /// wiped, and BOTH are needed: elapsed() goes back to 0 while the stored pairs still carry the
+  /// previous run's larger tMs, so without ResetHistory the next Sample() appends a point EARLIER
+  /// than its own history -- the prune window goes negative and Rate() computes a negative dt
+  /// (it returns false, so the symptom is a rate that has quietly stopped, not a wrong number).
+  ///
+  /// Master's comment on this pair says the counters "were zeroed by the matching stopTimer".
+  /// They are not -- its stopTimer calls ClearInternalDataCount(), which only syncs
+  /// lastFilledIndex, byte-identical to ours. ResetHistory() is what makes it correct, so it is
+  /// ported and the reasoning is restated here rather than copied.
+  sampleClock.restart();
+  rateStore.ResetHistory();
+  timer->start(maxFillTimeinMilliSec);
+  sampleTimer->start(maxFillTimeinMilliSec);
+  /// The monitor's DAQ gate (P22). It must not sample while the DAQ is idle -- a monitor left
+  /// open over an idle bench would plot a flat 0 Hz line and look like a dead detector rather
+  /// than a stopped one. DAQStarted also zeroes the plot's ABSOLUTE time and erases the previous
+  /// run's points, so one run == one time zero on BOTH clocks (this one and sampleClock).
+  acqRunning = true;
+  if( rateMonitor ) rateMonitor->DAQStarted();
+  // emit startWorkerTimer(maxFillTimeinMilliSec);
+}
+
+void SingleHistograms::stopTimer(){
+  // printf("timer stop\n");
+  timer->stop();
+  sampleTimer->stop();
+  // emit stopWorkerTimer();
+  isFillingHistograms = false; // this will also break the FillHistogram do-loop
+  ClearInternalDataCount();
+  /// Last, as master orders it: DAQStopped() takes the last frame of what is on screen, so it
+  /// should run after the fill has actually been stopped and the cursors synced, not before.
+  acqRunning = false;                      /// freeze the monitor: no sampling, no timer, no pump
+  if( rateMonitor ) rateMonitor->DAQStopped();
+}
+
+
+//^============================== the Rate Monitor window (P22)
+
+/// master's `new RateMonitor(digi, nDigi, this)` becomes `digiManager` -- see the ctor comment in
+/// RateMonitor.h. Everything below this point is master's, unchanged.
+void SingleHistograms::SetInflux(InfluxDB * db, const QString & database){
+  influx = db;
+  influxDatabase = database;
+  if( rateMonitor ) rateMonitor->SetInflux( influx, influxDatabase, influxOut );
+}
+
+void SingleHistograms::SetInfluxOut(bool on){
+  if( influxOut == on ) return;
+  influxOut = on;
+  if( rateMonitor ) rateMonitor->SetInflux( influx, influxDatabase, influxOut );
 }
 
 QString SingleHistograms::TotalRateKey(int d, int ch) const{

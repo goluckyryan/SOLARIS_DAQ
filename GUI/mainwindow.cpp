@@ -3002,8 +3002,23 @@ void MainWindow::SetupInflux(){
     influx = NULL;
   }
 
+  /// Every exit of this function must run it, and that is NOT decoration: this function DELETES
+  /// and rebuilds the singleton, and SingleHistograms now caches the pointer (P22 -- it forwards
+  /// it to the monitor, which writes a batch per tick). A window that keeps the old pointer after
+  /// an early return is holding freed memory, and the next tick writes through it. master hit
+  /// exactly this and its comment on NotifyWindows is the record of it.
+  ///
+  /// The windows' contract is "null / unset = disable the output UI", so failures must be
+  /// announced too -- a silent no-notify leaves a checkbox that looks enabled and does nothing.
+  /// singleHistograms is created lazily (OpenSingleHistograms) and SetupInflux runs first at
+  /// startup, hence the null guard rather than an assumption.
+  auto NotifyWindows = [this](){
+    if( singleHistograms ) singleHistograms->SetInflux(influx, DatabaseName);
+  };
+
   if( DatabaseIP.isEmpty() || DatabaseName.isEmpty() ){
     LogMsg("No Database IP or Name. No database will be used.");
+    NotifyWindows();
     return;
   }
 
@@ -3018,6 +3033,7 @@ void MainWindow::SetupInflux(){
         LogMsg("<font style=\"color : red;\">A Token is required for accessing the database.</font>");
         delete influx;
         influx = nullptr;
+        NotifyWindows();
         return;
       }
       
@@ -3059,6 +3075,11 @@ void MainWindow::SetupInflux(){
   }else{
     LogMsg("No database is provided.");
   }
+
+  /// the remaining exits all fall through to here: success, database NOT found, URL not valid,
+  /// and "no database provided". Notifying once at the end covers all four, and `influx` is
+  /// already correct (nullified by each failure branch above) by the time control reaches here.
+  NotifyWindows();
 }
 
 void MainWindow::SetupElog(){

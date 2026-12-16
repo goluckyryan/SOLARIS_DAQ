@@ -51,6 +51,7 @@ HEADERS += mainwindow.h \
            Histogram2D.h \
            SingleHistograms.h \
            Analyzer.h \
+           RateMonitor.h \
            RateStore.h \
            RebinDialog.h
 
@@ -74,6 +75,7 @@ SOURCES += main.cpp \
            SOLARISpanel.cpp \
            qcustomplot.cpp \
            SingleHistograms.cpp \
+           RateMonitor.cpp \
            Analyzer.cpp
 
 # Analyses are NOT compiled into the binary: they are built separately into .so files by

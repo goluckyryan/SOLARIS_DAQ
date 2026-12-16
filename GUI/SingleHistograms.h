@@ -25,6 +25,8 @@
 #include "Histogram1D.h"
 #include "Histogram2D.h"
 #include "RateStore.h"
+class RateMonitor;   // P22: created lazily by the Rate Monitor button, owned by this class
+class InfluxDB;      // not owned -- MainWindow's singleton, may be null
 
 class HistWorker; // Forward declaration
 
@@ -75,6 +77,22 @@ public:
   /// The trailing averaging window for EVERY instantaneous number in the app.
   void SetRateTimeBase(int ms);
   int  RateTimeBase() const { return rateBaseMs; }
+
+  /// ------------------------------------------------------------ the Rate Monitor window (P22)
+  /// master keeps SampleRates() and rateStore PUBLIC precisely because RateMonitor reaches into
+  /// them: the monitor is PART OF the sampling clock (it pumps the store on its own tick so a trace
+  /// point and a histogram label are the same sample, not two) and it lists live keys to fill its
+  /// picker. Making them private would need a forwarding method per read -- more public API for the
+  /// same coupling, and easier to get out of step. GUI thread only.
+  void SampleRates();
+  RateStore rateStore;
+  /// MainWindow's InfluxDB singleton + database name. Either may be null/empty -- the monitor's
+  /// "Influx out" checkbox self-disables with an explanatory tooltip rather than silently doing
+  /// nothing. Called from SetupInflux as well as at window creation, because Program Settings can
+  /// (re)configure the database mid-session while a monitor is already open.
+  void SetInflux(InfluxDB * db, const QString & database);
+  /// the monitor's "Influx out" preference, flipped by its own checkbox
+  void SetInfluxOut(bool on);
   // void SetFillHistograms(bool onOff) { fillHistograms = onOff;}
   // bool IsFillHistograms() const {return fillHistograms;}
 
@@ -94,39 +112,11 @@ signals:
 
 public slots:
   void FillHistograms();
-  void startTimer(){
-    /// Sync the fill cursor before the timer runs, same reasoning as the chkIsFillHistogram
-    /// connection: everything the ring collected since the last sync (previous-run tail, or the
-    /// whole backlog of a run during which filling was off) would otherwise be replayed into
-    /// the plots as one sudden burst on the first pass.
-    suspendFilling = true;
-    WaitForFillToDrain();
-    ClearInternalDataCount();
-    suspendFilling = false;
-    /// One DAQ run == one time zero. The sampling clock restarts AND the store's histories are
-    /// wiped, and BOTH are needed: elapsed() goes back to 0 while the stored pairs still carry the
-    /// previous run's larger tMs, so without ResetHistory the next Sample() appends a point EARLIER
-    /// than its own history -- the prune window goes negative and Rate() computes a negative dt
-    /// (it returns false, so the symptom is a rate that has quietly stopped, not a wrong number).
-    ///
-    /// Master's comment on this pair says the counters "were zeroed by the matching stopTimer".
-    /// They are not -- its stopTimer calls ClearInternalDataCount(), which only syncs
-    /// lastFilledIndex, byte-identical to ours. ResetHistory() is what makes it correct, so it is
-    /// ported and the reasoning is restated here rather than copied.
-    sampleClock.restart();
-    rateStore.ResetHistory();
-    timer->start(maxFillTimeinMilliSec);
-    sampleTimer->start(maxFillTimeinMilliSec);
-    // emit startWorkerTimer(maxFillTimeinMilliSec);
-  }
-  void stopTimer(){
-    // printf("timer stop\n");
-    timer->stop();
-    sampleTimer->stop();
-    // emit stopWorkerTimer();
-    isFillingHistograms = false; // this will also break the FillHistogram do-loop
-    ClearInternalDataCount();
-  }
+  /// MOVED OUT OF LINE for P22: the bodies now call RateMonitor methods, and this header only
+  /// forward-declares it (RateMonitor.h includes THIS header, so including it back would be a
+  /// cycle). master keeps these two out of line for the same reason.
+  void startTimer();
+  void stopTimer();
 
 private:
 
@@ -172,15 +162,7 @@ private:
   H2Counts c2[MaxNumberOfDigitizer];
   std::vector<uint32_t> scratch;   ///< GUI thread only
 
-  /// Pump the RateStore from the worker atomics: a channel's total and its live 1D gate sums, for
-  /// every channel that is MOUNTED or MONITORED. Runs on the GUI thread from the fill clock, not
-  /// from the replot clock -- see the call site in ReplotHistograms/FillHistograms for why.
-  void SampleRates();
-
-  /// RateStore keys are "<d>_<sn>_<ch>"; gate keys append "/g<id>". Created by Sample(), so a key
-  /// with no sample yet simply has no history and Rate() returns false -- which is what keeps the
-  /// label showing a bare count instead of "0 Hz" before the first sample lands.
-  RateStore rateStore;
+  /// rateStore and SampleRates() moved to the PUBLIC block above (P22: RateMonitor uses both).
   /// scratch for Rate()'s out-param. Member, not local: SampleRates() runs every fill tick and
   /// the value never escapes the call, so there is no reason to construct one per gate per tick.
   /// NOT shared with the worker -- SampleRates() is GUI thread only.
@@ -244,6 +226,17 @@ private:
   QThread * workerThread;
   HistWorker * histWorker;
   RComboBox * cbRateBase = nullptr;   ///< the ONE rate window, see SetRateTimeBase()
+  /// Created on the first Rate Monitor click, then only raised. Owned and deleted HERE --
+  /// RateMonitor keeps a raw `ss` back-pointer, so it must die before this object does.
+  RateMonitor * rateMonitor = nullptr;
+  InfluxDB * influx = nullptr;        ///< NOT owned (MainWindow's singleton; may be null)
+  QString influxDatabase;
+  /// The monitor's "Influx out" preference, kept HERE rather than in the window: the window is
+  /// created lazily and can be closed and reopened, and the setting must outlive it. (Persisting it
+  /// is the json tranche's job -- see 2w "Deliberate omissions"; today it is session-only.)
+  bool influxOut = false;
+  /// mirrors startTimer/stopTimer so a monitor created MID-RUN knows to join the clock. GUI thread.
+  bool acqRunning = false;
   QTimer * timer;
   /// GUI-thread clock for rate sampling. Deliberately SEPARATE from both other clocks:
   ///   * not on `timer` -- that drives the fill WORKER (histWorker was moveToThread'd), and
