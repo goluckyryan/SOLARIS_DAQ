@@ -839,7 +839,18 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
 
       if( digiManager->GetFPGAType(iDigi) == DPPType::PHA ) SetupPHAChannels(iDigi);
       if( digiManager->GetFPGAType(iDigi) == DPPType::PSD ) SetupPSDChannels(iDigi);
-
+      /// master:388fe4c inserts QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents)
+      /// here, on the theory that combo-box popup lists pile up events during construction and make
+      /// the build grow as n^1.5 (16 boards: 13.4 s -> 4.4 s). NOT ported: it does not reproduce on
+      /// this branch, measured 2026-12-15 with the real panel on dummies -- 16 boards x 64 ch builds
+      /// in 2214 ms WITHOUT it and 2218 ms WITH it (22296 combo boxes either way), and our growth
+      /// exponent across N=2/4/8/16 is 0.84/0.92/1.03, i.e. linear, not n^1.5. Master's 13.4 s starting
+      /// point is itself 6x ours, so the pile-up is a property of master's panel construction, not of
+      /// this one. processEvents() is not free either: it pumps the broker's queued ParamChanged
+      /// lambda (GUI/mainwindow.cpp:874) into a half-built panel -- bounded, but a real re-entrancy
+      /// surface bought for a saving that is not there. shortcut: if panel construction ever goes
+      /// super-linear here (watch the combos-per-board build time), re-run tests/panel_build_time.cpp
+      /// and re-test this line then.
       {//@============== Status  tab
         QTabWidget * statusTab = new QTabWidget(digiTab[iDigi]);
         chTabWidget[iDigi]->addTab(statusTab, "Status");
@@ -1403,9 +1414,21 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
     }
   });
 
-  for( ID = 0; ID < nDigi; ID ++) EnableControl();
-
+  /// Once: EnableControl() already loops over every board itself (`for( int id = 0; id < nDigi; id++)`,
+  /// GUI/digiSettingsPanel.cpp:2369), so calling it per board redid the whole panel nDigi times. It
+  /// reads no member other than nDigi -- `ID` appears inside it only in a commented-out line -- so
+  /// there is no per-board state for the removed loop to have been varying.
+  ///
+  /// Its FIRST statement is UpdatePanelFromMemory(true), which is ID-scoped, so this is the one place
+  /// where collapsing the loop could have changed which board got refreshed. It does not: that call
+  /// returns at `if( !isVisible() ) return;` (GUI/digiSettingsPanel.cpp:2507) and the panel is not
+  /// shown until MainWindow::OpenDigitizersSettings() calls show() after the constructor returns
+  /// (GUI/mainwindow.cpp:1276). Same on both sides of the change, for every board. MainWindow
+  /// refreshes it after construction and the tab-change handler refreshes each board when its tab
+  /// opens, so nothing is lost by doing it once.
   ID = 0;
+  EnableControl();
+
 
   cbBdSettings->setCurrentText("ModelName");
   cbChSettings->setCurrentIndex(10);
