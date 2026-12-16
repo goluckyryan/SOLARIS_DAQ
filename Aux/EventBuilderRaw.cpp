@@ -110,15 +110,16 @@ public:
     filePos = ftell(inFile);
     numBlock++;
 
-    // Decode
-    decoder.LoadBlob(blobBuffer, blobSize, dppType);
+    // Decode. LoadBlob takes the PSD flag, not the firmware name -- the decoder used to compare
+    // that string per hit. dppType stays a string because the rest of this reader reports it.
+    decoder.LoadBlob(blobBuffer, blobSize, dppType == DPPType::PSD);
 
-    // Collect all physics hits
-    hits.clear();
-    RawDecoder::DecodedHit dh;
-    while( decoder.Next(dh) ){
-      hits.push_back(dh);
-    }
+    /// Collect all physics hits. Hits() is a const reference into the decoder, valid until the next
+    /// LoadBlob() -- which this reader does not call until the next ReadNextBlob(), so the copy into
+    /// the member is what keeps the hits alive across ReadNextHit() calls. It is also cheaper than it
+    /// looks: DecodedHit is now 40 B (was 208 B) and holds no vectors, so this is a memcpy per hit
+    /// rather than the deep copy of six std::vectors it used to be.
+    hits.assign(decoder.Hits().begin(), decoder.Hits().end());
     hitCursor = 0;
 
     return 0;

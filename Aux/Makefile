@@ -29,5 +29,11 @@ ClassInfluxDB.o : ../core/ClassInfluxDB.cpp ../core/ClassInfluxDB.h
 test: test.cpp ../core/ClassDigitizer2Gen.o ../core/ClassInfluxDB.o ../core/RawDecoder.h ../core/Hit.h
 	$(CC) $(CFLAG) test.cpp ../core/ClassDigitizer2Gen.o ../core/ClassInfluxDB.o -o test -lcurl -lCAEN_FELib -lX11
 
+# P25 (master:14fbcc3): validates RawDecoder against a LIVE board using the board's own internal
+# test pulse as a known stimulus. Needs the digitizer to itself -- stop the broker first, it holds
+# the only CAEN_FELib connection the board will accept an ACQ from. Not in "all" for that reason.
+testRawDecoder: testRawDecoder.cpp ../core/ClassDigitizer2Gen.o ../core/ClassInfluxDB.o ../core/RawDecoder.h ../core/Hit.h
+	$(CC) $(CFLAG) testRawDecoder.cpp ../core/ClassDigitizer2Gen.o ../core/ClassInfluxDB.o -o testRawDecoder -lcurl -lCAEN_FELib -lX11
+
 clean:
-	-rm EventBuilder EventBuilderRaw test testOnlineBuilder
+	-rm EventBuilder EventBuilderRaw test testRawDecoder testOnlineBuilder

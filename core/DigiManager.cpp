@@ -685,6 +685,20 @@ void DigiManager::ReadDataLoop(int digiIndex) {
       }
     }
 
+    /// Raw: the blob holding the board's Stop Run event is the last thing the endpoint sends for a
+    /// run, and it never returns CAEN_FELib_Stop after it. Waiting for that would run the loop until
+    /// StopACQ's drain cap and record the run as truncated (master:d1236b7, re-homed: master's check
+    /// lived in ReadDataThread, which this branch never instantiates). BEFORE the ret break: a run
+    /// that ends on the event usually returns 0 or a timeout on the NEXT call, and anything placed
+    /// after a break for ret < 0 would be unreachable on exactly those runs.
+    if (digi[digiIndex]->StopRunSeen()) {
+      if (onLogMessage) {
+        onLogMessage("Digi-" + std::to_string(digi[digiIndex]->GetSerialNumber())
+                     + " Stop Run event received.");
+      }
+      break;
+    }
+
     if (ret < 0) break;  // CAEN_FELib_Stop or error
 
     if (ret == 0) {

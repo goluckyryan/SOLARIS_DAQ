@@ -36,6 +36,8 @@ void Digitizer2Gen::Initialization(){
 
   serialNumber = 0;
   FPGAType = "";
+  isPSD = false;
+  isSupportedFw = false;
   nChannels = 0;
   tick2ns = 0;
   CupVer = 0;
@@ -79,6 +81,10 @@ void Digitizer2Gen::SetDummy(unsigned int sn, unsigned short nCh, std::string fp
   serialNumber = sn;
   nChannels = nCh;
   FPGAType = fpga;
+  /// derived from the argument, not hardcoded: unlike master, our SetDummy() takes the firmware
+  /// type, so a PSD dummy must not be decoded as PHA.
+  isPSD = ( fpga == DPPType::PSD );
+  isSupportedFw = ( fpga == DPPType::PHA || isPSD );
 
   // Rebuild settings arrays and maps for the correct FPGA type
   if( fpga == DPPType::PSD ){
@@ -936,6 +942,8 @@ int Digitizer2Gen::OpenDigitizer(const char * url){
   //========== PHA and PSD are the same
   serialNumber = atoi(ReadValue(PHA::DIG::SerialNumber).c_str());
   FPGAType = ReadValue(PHA::DIG::FirmwareType);
+  isPSD = ( FPGAType == DPPType::PSD );
+  isSupportedFw = ( FPGAType == DPPType::PHA || isPSD );
   FPGAVer = atoi(ReadValue(PHA::DIG::FPGA_firmwareVersion).c_str());
   nChannels = atoi(ReadValue(PHA::DIG::NumberOfChannel).c_str());
   ModelName = ReadValue(PHA::DIG::ModelName);
@@ -1486,16 +1494,19 @@ int Digitizer2Gen::ReadData(){
   /// null for a dummy, since only SetDataFormat() allocates it and that returns early when the
   /// CAEN handle is 0. Stop rather than Timeout: ReadDataThread::run() has no sleep of its own,
   /// so every other code loops straight back in and spins a core.
+  /// per call, not latched, and ABOVE the early return: a call that bails out must not leave the
+  /// previous blob's value set, or a read loop polling StopRunSeen() ends the run twice.
+  stopRunSeen = false;
   if( isDummy || hit == NULL ) return CAEN_FELib_Stop;
 
-  if( FPGAType != DPPType::PHA && FPGAType != DPPType::PSD ) return -404;
+  if( !isSupportedFw ) return -404;
 
   /// local, not a member: the GUI thread calls ReadValue() on this same object while we are here,
   /// and a shared member would let it overwrite our status between the read and the check below.
   int ret = CAEN_FELib_GenericError;
 
   if( hit->dataType == DataFormat::ALL ){
-    if( FPGAType == DPPType::PHA ){
+    if( !isPSD ){
       ret = CAEN_FELib_ReadData(ep_handle, 100,
         &hit->channel,
         &hit->timestamp,
@@ -1562,7 +1573,7 @@ int Digitizer2Gen::ReadData(){
     hit->isTraceAllZero = false;
 
   }else if( hit->dataType == DataFormat::OneTrace){
-    if( FPGAType == DPPType::PHA ){
+    if( !isPSD ){
       ret = CAEN_FELib_ReadData(ep_handle, 100,
         &hit->channel,
         &hit->timestamp,
@@ -1604,7 +1615,7 @@ int Digitizer2Gen::ReadData(){
     hit->isTraceAllZero = false;
 
   }else if( hit->dataType == DataFormat::NoTrace){
-    if( FPGAType == DPPType::PHA ){
+    if( !isPSD ){
       ret = CAEN_FELib_ReadData(ep_handle, 100,
         &hit->channel,
         &hit->timestamp,
@@ -1640,7 +1651,7 @@ int Digitizer2Gen::ReadData(){
     hit->isTraceAllZero = true;
 
   }else if( hit->dataType == DataFormat::MiniWithFineTime){
-    if( FPGAType == DPPType::PHA ){
+    if( !isPSD ){
       ret = CAEN_FELib_ReadData(ep_handle, 100,
         &hit->channel,
         &hit->timestamp,
@@ -1660,7 +1671,7 @@ int Digitizer2Gen::ReadData(){
     hit->isTraceAllZero = true;
 
   }else if( hit->dataType == DataFormat::Minimum){
-    if( FPGAType == DPPType::PHA ){
+    if( !isPSD ){
       ret = CAEN_FELib_ReadData(ep_handle, 100,
         &hit->channel,
         &hit->timestamp,
@@ -1682,14 +1693,16 @@ int Digitizer2Gen::ReadData(){
     ret = CAEN_FELib_ReadData(ep_handle, 100, hit->data, &hit->dataSize, &hit->n_events);
 
     if( ret == CAEN_FELib_Success && hit->dataSize > 0 ){
-      rawDecoder.LoadBlob(hit->data, hit->dataSize, FPGAType);
+      rawDecoder.LoadBlob(hit->data, hit->dataSize, isPSD);
+      stopRunSeen = rawDecoder.SawStopRun();
 
-      // Decode all hits and push to ring buffers (waveform samples are skipped)
-      RawDecoder::DecodedHit decoded;
-      while( rawDecoder.Next(decoded) ){
+      // Decode all hits and push to ring buffers (waveform samples are skipped). Read in place:
+      // Hits() is a const reference into the decoder, valid until the next LoadBlob(), so there is
+      // no per-hit copy the way the old Next(DecodedHit&) made one.
+      for( const RawDecoder::DecodedHit & decoded : rawDecoder.Hits() ){
         if( decoded.channel < nChannels ){
           ringBuffer[decoded.channel].push({decoded.energy, decoded.energy_short});
-          /// Both timestamps are raw here (RawDecoder.h:16-17), so apply the same scaling the DPP
+          /// Both timestamps are raw here (RawDecoder.h:18-19), so apply the same scaling the DPP
           /// path below applies in place: timestamp -> ns, fine_timestamp -> units of 1/1024 ns.
           /// Only filled when something is actually analysing; see fillHitRing.
           if( fillHitRing.load(std::memory_order_relaxed) ){
@@ -1784,6 +1797,10 @@ void Digitizer2Gen::OpenOutFile(std::string fileName, const char * mode){
   outFileNameBase = fileName;
   const char * ext = (hit && hit->dataType == DataFormat::Raw) ? "sol_raw" : "sol";
   snprintf(outFileName, sizeof(outFileName), "%s_%03d.%s", fileName.c_str(), outFileIndex, ext);
+  /// Default stdio buffering on purpose: no setvbuf() to a large buffer, here or after the rollover
+  /// fopen. A big buffer saves CPU in the read thread but holds up to its size of data in memory, so
+  /// a crash or kill loses it, and at low rates it reaches disk minutes late. The DAQ puts not losing
+  /// data first, and readout is limited by the network link, not by this thread's CPU.
   outFile = fopen(outFileName, mode);
   if( outFile == NULL ){
     /// Set the error flag like the write/rollover failures do: without it SaveDataToFile()
@@ -1845,7 +1862,7 @@ void Digitizer2Gen::SaveDataToFile(){
     fwrite(&dataStartIdentifier,      2, 1, outFile);
     fwrite(&hit->channel,             1, 1, outFile);
     fwrite(&hit->energy,              2, 1, outFile);
-    if( FPGAType == DPPType::PSD ) fwrite(&hit->energy_short, 2, 1, outFile);
+    if( isPSD ) fwrite(&hit->energy_short, 2, 1, outFile);
     fwrite(&hit->timestamp,           6, 1, outFile);
     fwrite(&hit->fine_timestamp,      2, 1, outFile);
     fwrite(&hit->flags_high_priority, 1, 1, outFile);
@@ -1870,7 +1887,7 @@ void Digitizer2Gen::SaveDataToFile(){
     fwrite(&dataStartIdentifier,        2, 1, outFile);
     fwrite(&hit->channel,               1, 1, outFile);
     fwrite(&hit->energy,                2, 1, outFile);
-    if( FPGAType == DPPType::PSD ) fwrite(&hit->energy_short, 2, 1, outFile);
+    if( isPSD ) fwrite(&hit->energy_short, 2, 1, outFile);
     fwrite(&hit->timestamp,             6, 1, outFile);
     fwrite(&hit->fine_timestamp,        2, 1, outFile);
     fwrite(&hit->flags_high_priority,   1, 1, outFile);
@@ -1883,7 +1900,7 @@ void Digitizer2Gen::SaveDataToFile(){
     fwrite(&dataStartIdentifier,      2, 1, outFile);
     fwrite(&hit->channel,             1, 1, outFile);
     fwrite(&hit->energy,              2, 1, outFile);
-    if( FPGAType == DPPType::PSD ) fwrite(&hit->energy_short, 2, 1, outFile);
+    if( isPSD ) fwrite(&hit->energy_short, 2, 1, outFile);
     fwrite(&hit->timestamp,           6, 1, outFile);
     fwrite(&hit->fine_timestamp,      2, 1, outFile);
     fwrite(&hit->flags_high_priority, 1, 1, outFile);
@@ -1893,7 +1910,7 @@ void Digitizer2Gen::SaveDataToFile(){
     fwrite(&dataStartIdentifier, 2, 1, outFile);
     fwrite(&hit->channel,        1, 1, outFile);
     fwrite(&hit->energy,         2, 1, outFile);
-    if( FPGAType == DPPType::PSD ) fwrite(&hit->energy_short, 2, 1, outFile);
+    if( isPSD ) fwrite(&hit->energy_short, 2, 1, outFile);
     fwrite(&hit->timestamp,      6, 1, outFile);
     fwrite(&hit->fine_timestamp, 2, 1, outFile);
 
@@ -1901,7 +1918,7 @@ void Digitizer2Gen::SaveDataToFile(){
     fwrite(&dataStartIdentifier, 2, 1, outFile);
     fwrite(&hit->channel,        1, 1, outFile);
     fwrite(&hit->energy,         2, 1, outFile);
-    if( FPGAType == DPPType::PSD ) fwrite(&hit->energy_short, 2, 1, outFile);
+    if( isPSD ) fwrite(&hit->energy_short, 2, 1, outFile);
     fwrite(&hit->timestamp,      6, 1, outFile);
 
   }else if( hit->dataType == DataFormat::Raw){

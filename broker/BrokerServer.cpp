@@ -774,6 +774,17 @@ void BrokerServer::ReadDataLoop(int digiIndex) {
                               digi[digiIndex]->GetDroppedHitCount()));
     }
 
+    /// Raw: end the loop on the blob carrying the board's Stop Run event -- see the same check in
+    /// core/DigiManager.cpp's standalone loop, and master:d1236b7. In the broker this matters twice
+    /// as much: the client's `stop` waits for this thread to join, so a loop that keeps spinning on
+    /// an endpoint with nothing left to give holds StopACQ's drain cap on every Raw run.
+    if (digi[digiIndex]->StopRunSeen()) {
+      PublishLog("Digi-" + std::to_string(digi[digiIndex]->GetSerialNumber())
+                 + " Stop Run event received.");
+      digi[digiIndex]->hit->ClearTrace();
+      break;
+    }
+
     if (ret == CAEN_FELib_Stop) {
       digi[digiIndex]->hit->ClearTrace();
       break;

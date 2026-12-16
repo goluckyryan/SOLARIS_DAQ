@@ -84,6 +84,10 @@ class Digitizer2Gen {
     unsigned int serialNumber;
     unsigned int CupVer;
     std::string  FPGAType; // look the DigitiParameter.h::PHA::DIG::FirwareType, DPP_PHA, DPP_ZLE, DPP_PSD, DPP_DAW, DPP_OPEN, and Scope
+    /// FPGAType as flags, set with it (ctor, OpenDigitizer, SetDummy), so the per-call and per-hit
+    /// paths (ReadData, SaveDataToFile, the raw decoder) test a bool instead of comparing strings.
+    bool isPSD = false;
+    bool isSupportedFw = false;   // DPP_PHA or DPP_PSD
     unsigned int FPGAVer; // for checking copy setting
     unsigned short nChannels;
     unsigned short tick2ns;
@@ -372,6 +376,11 @@ class Digitizer2Gen {
     /// relaxed load is a plain mov. Off by default: hitRing stays empty until something asks.
     std::atomic<bool> fillHitRing{false};
 
+    /// Raw: the blob carrying the board's Stop Run event is the last thing the endpoint delivers for
+    /// a run, and it never returns CAEN_FELib_Stop after it. The read loops break on this instead of
+    /// running into StopACQ's drain cap and recording the run as truncated (master:d1236b7).
+    bool stopRunSeen = false;
+
     Hit *hit;  // should be hit[MaxNumber], when full or stopACQ, save into file
     void OpenOutFile(std::string fileName, const char * mode = "wb"); //overwrite binary
     void CloseOutFile();
@@ -379,6 +388,7 @@ class Digitizer2Gen {
     uint64_t GetFileSize() const {return outFileSize;}
     uint64_t GetTotalFilesSize() const {return FinishedOutFilesSize + outFileSize;}
     bool     GetFileWriteError() const {return fileWriteError;}
+    bool     StopRunSeen() const {return stopRunSeen;}
     uint64_t GetDroppedHitCount()  const {return droppedHitCount;}
     unsigned short GetOutFileIndex() const {return outFileIndex;} // number of files = index + 1
     std::string GetOutFileName() const {return outFileName;}
