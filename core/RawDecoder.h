@@ -143,23 +143,24 @@ private:
       /// bits as a word count and broke out of the WHOLE aggregate -- losing that event and
       /// everything queued behind it.
       ///
-      /// Measured on this board (VX2745 SN 32575, 98 MB of real Raw blobs, 2026-12-15): 640 of
-      /// 6113 hits lost -- 100 % of the 67 hits on ch52, plus 573 ch0 hits that were queued behind
-      /// them -- and 960 of 3840 time/counter events. So the defect needs no stat events to bite
-      /// (the regression test drops ch48/52/63 with none present), but stat events decide how hard.
+      /// Measured on this board (VX2745 SN 32575, 602 real Raw blobs, 2026-12-15): 640 of 6113
+      /// hits lost, in 121 of the 602 blobs. 520 of that came from 61 blobs carrying a ch48-63
+      /// PHYSICS hit and NO stat events at all, so stat events are not required -- but they add
+      /// the other 120, because a stat block covers all 64 channels and its ch48-63 entries trip
+      /// this the same way a physics word does.
       ///
       /// master:84808ab says its board "dropped almost every hit" because EnStatEvents puts one
-      /// time/counter event per channel AT THE FRONT of EVERY aggregate. That is true of master's
-      /// board and FALSE of ours: ours carries 64 stat events in only 60 of 601 aggregates, every
-      /// 10th one, at word offset 16037 of a 20297-word aggregate -- 79 % of the way IN, not at the
-      /// front. Same mechanism, different magnitude: a stat block near the end can only swallow the
-      /// tail of its own aggregate. Do not "correct" master's number to ours or vice versa.
+      /// time/counter event per channel AT THE FRONT of EVERY aggregate. The mechanism is right;
+      /// the position and frequency are properties of master's board. Ours carries 64 stat events
+      /// in 60 of 601 aggregates -- every 10th -- at word 16037 of a 20297-word aggregate, 79% of
+      /// the way IN. A stat block near the end can only swallow its own aggregate's tail. Do not
+      /// "correct" either board's number to the other's.
       ///
       /// Special events are top-level only (format_RAW.md: [63:60]=0x3 identifies an aggregate,
       /// never a word inside one; master's own tests/rawBlobWalk, which we do not carry, saw start
       /// and stop run only between aggregates); ParseBlob() handles them there.
       /// Regression tests: DAQ:tests/check_raw_highch.cpp (gitignored -- on the bench, not in a
-      /// clone), and DAQ:Aux/testRawDecoder.cpp Check 1/3 against a live board.  master:84808ab
+      /// clone), and DAQ:Aux/testRawDecoder.cpp Checks 1/3 against a live board.  master:84808ab
 
       // Check bit 63: single-word event (EnDataReduction)?
       if( (w0 >> 63) & 0x1 ){
