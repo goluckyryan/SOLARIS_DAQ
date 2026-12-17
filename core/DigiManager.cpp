@@ -665,7 +665,16 @@ void DigiManager::ReadDataLoop(int digiIndex) {
       std::lock_guard<std::mutex> lock(digiMutex[digiIndex]);
       ret = digi[digiIndex]->ReadData();
 
-      if (ret > 0 && isSaveData[digiIndex]) {
+      /// STANDALONE-SAVE (§8): the guard was `ret > 0`, which is NEVER true. ReadData() returns a
+      /// CAEN status and CAEN_FELib_Success is 0 -- the enum's maximum is 0 (codes 1..14 are
+      /// CAEN_FELib_NodeType_t, delivered as an out-parameter by GetNodeProperties, never returned).
+      /// So SaveDataToFile() was unreachable and a standalone saving run wrote nothing.
+      /// Gate on Success, matching master:CustomThreads.h:43 and our own daemon loop
+      /// (broker/BrokerServer.cpp:759) -- the two loops already proven on this bench.
+      /// NOT unconditional: ReadData() returns at the `ret != Success` check below WITHOUT clearing
+      /// `hit`, which is a persistent member, so a save on a timeout re-writes the PREVIOUS event.
+      /// tests/check_standalone_save measures that duplication directly.
+      if (ret == CAEN_FELib_Success && isSaveData[digiIndex]) {
         digi[digiIndex]->SaveDataToFile();
       }
     }
@@ -699,7 +708,17 @@ void DigiManager::ReadDataLoop(int digiIndex) {
       break;
     }
 
-    if (ret < 0) break;  // CAEN_FELib_Stop or error
+    /// STANDALONE-SAVE (§8), second half: `ret < 0` also caught CAEN_FELib_Timeout (-11), which is
+    /// what CAEN_FELib_ReadData returns whenever no event arrives within its 100 ms. The thread
+    /// therefore died almost immediately at any realistic rate -- and died silently, since the only
+    /// trace was the "ReadDataLoop stopped" line at the foot of the loop.
+    ///
+    /// Timeout is the ONLY negative that must not end the loop: Stop (-12) is the endpoint's own
+    /// "no more data", and -404 (unsupported firmware) and GenericError are conditions that cannot
+    /// heal by looping. Master breaks only on Stop, which leaves it spinning at full CPU on -404;
+    /// excluding just Timeout keeps master's idle-board behaviour without inheriting that spin.
+    /// The 100 ms block inside ReadData() is the idle wait -- no sleep needed here.
+    if (ret != CAEN_FELib_Success && ret != CAEN_FELib_Timeout) break;
 
     if (ret == 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
