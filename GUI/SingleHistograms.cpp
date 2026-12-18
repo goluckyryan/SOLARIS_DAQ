@@ -11,12 +11,17 @@
 #include <QHBoxLayout>
 #include <QRandomGenerator>
 #include <QScreen>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
+#include <cstdio>      // ::rename() in writeSettingsFile
 
 SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi, QString rawDataPath, QMainWindow * parent) : QMainWindow(parent){
   DebugPrint("%s", "SingleHistograms");
   this->digiManager = digiManager;
   this->nDigi = nDigi;
-  this->settingPath = rawDataPath + "/HistogramSettings.txt";
+  this->settingPath       = rawDataPath + "/HistogramSettings.json";
+  this->legacySettingPath = rawDataPath + "/HistogramSettings.txt";
 
   maxFillTimeinMilliSec = SingleHistogramFillingTime;
 
@@ -116,6 +121,7 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
     connect(chkAutoRefresh, QCheckBoxStateSignal, this, [=](){
       if( !isSignalSlotActive ) return;
       UpdateRefreshRate();
+      markSettingsDirty();
     });
 
     ctrlLayout->addWidget(new QLabel("Refresh [ms] :", this), 0, 7);
@@ -130,6 +136,7 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
     connect(sbRefresh, &RSpinBox::valueChanged, this, [=](double){
       if( !isSignalSlotActive ) return;
       UpdateRefreshRate();
+      markSettingsDirty();
     });
 
     lbEffRefresh = new QLabel(this);
@@ -143,6 +150,51 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
     QPushButton * bnSaveButton = new QPushButton("Save Hist. Settings", this);
     ctrlLayout->addWidget(bnSaveButton, 1, 9, 1, 2);
     connect(bnSaveButton, &QPushButton::clicked, this, &SingleHistograms::SaveSetting);
+
+    //^---- Auto save (P21, master's b275b6f): every change schedules ONE debounced write
+    //^     (quiet 1.5 s, starvation cap 5 s). Off = the button and the dtor's flush do
+    //^     everything, like before this existed. Kept on row 1 next to the button rather than
+    //^     master's row 3, because OUR control grid puts Save at (1,9) -- the two buttons that
+    //^     share a footprint here are Save and Rate Monitor, not Save and Auto save.
+    chkAutoSave = new QCheckBox("Auto save", this);
+    chkAutoSave->setObjectName("chkAutoSave");
+    chkAutoSave->setChecked(true);
+    chkAutoSave->setToolTip("Write HistogramSettings.json 1.5 s after the last change "
+      "(at most 5 s after the first). The write happens on its own "
+      "thread -- the plots never wait for the disk. Uncheck to save "
+      "only with the button.");
+    connect(chkAutoSave, &QCheckBox::toggled, this, [=](bool on){
+      if( !isSignalSlotActive ) return;
+      sbAutoSaveQuietMs->setEnabled( on );
+      if( on ){ markSettingsDirty(); return; }        // re-enabling: persist what changed meanwhile
+      settingsDirty = false;                          // unchecking ABANDONS pending marks:
+      if( autoSaveTimer ) autoSaveTimer->stop();      // manual mode means the button decides
+    });
+
+    //^ The quiet period itself: written this long after the LAST change; the starvation cap
+    //^ rides along at max(5 s, 2 x quiet) -- see autoSaveTick.
+    sbAutoSaveQuietMs = new RSpinBox(this);
+    sbAutoSaveQuietMs->setObjectName("sbAutoSaveQuietMs");
+    sbAutoSaveQuietMs->setRange(250, 60000);
+    sbAutoSaveQuietMs->setDecimals(0);
+    sbAutoSaveQuietMs->setSingleStep(250);
+    sbAutoSaveQuietMs->setValue(1500);
+    sbAutoSaveQuietMs->setSuffix(" ms");
+    sbAutoSaveQuietMs->setToolTip("Auto save waits this long after the LAST change before writing "
+      "(burst cap: max(5 s, 2x this). The write itself never blocks the plots.");
+    connect(sbAutoSaveQuietMs, &RSpinBox::valueChanged, this, [=](double){
+      if( !isSignalSlotActive ) return;
+      markSettingsDirty();   // the wait time is itself a persisted preference
+    });
+
+    ctrlLayout->addWidget(chkAutoSave, 1, 3, 1, 2);
+    ctrlLayout->addWidget(new QLabel("Wait time before Auto save :", this), 1, 4, 1, 2, Qt::AlignRight | Qt::AlignVCenter);
+    ctrlLayout->addWidget(sbAutoSaveQuietMs, 1, 5);
+    sbAutoSaveQuietMs->setEnabled(true);
+
+    autoSaveTimer = new QTimer(this);
+    autoSaveTimer->setObjectName("autoSaveTimer");
+    connect(autoSaveTimer, &QTimer::timeout, this, &SingleHistograms::autoSaveTick);
 
     //^---- the trailing averaging window for EVERY instantaneous rate in the app: the histogram
     //^     "Total Entry [x.x Hz]" label and every gate label. One control, one value -- see
@@ -238,16 +290,22 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
         connect(hist[i][j], &Histogram1D::GateDeleted,  this, [this](const QString & k){
           rateStore.Drop(k);
           if( rateMonitor ) rateMonitor->RefreshStorePicker();
+          markSettingsDirty();
         });
         connect(hist[i][j], &Histogram1D::GateCreated,  this, [=](const QString & k, const QString & name){
           rateStore.Register(k);
           rateStore.SetMeta(k, i, j, QString("Digi-%1 ch-%2  ·  %3").arg(digiManager->GetSerialNumber(i)).arg(j).arg(name));
           if( rateMonitor ) rateMonitor->RefreshStorePicker();
+          markSettingsDirty();
         });
         connect(hist[i][j], &Histogram1D::GateRenamed,  this, [=](const QString & k, const QString & name){
           rateStore.SetMeta(k, i, j, QString("Digi-%1 ch-%2  ·  %3").arg(digiManager->GetSerialNumber(i)).arg(j).arg(name));
           if( rateMonitor ) rateMonitor->RefreshStorePicker();
+          markSettingsDirty();
         });
+        /// A gate DRAG is a layout change: the bounds are saved, so the file must be rewritten.
+        /// The one master marks that step 17's rate port did not need -- it changed no file.
+        connect(hist[i][j], &Histogram1D::GateBoundsChanged, this, [this](const QString &){ markSettingsDirty(); });
       }
       hist2D[i] = new Histogram2D("Digi-" + QString::number(digiManager->GetSerialNumber(i)), "Channel", "Raw Energy [ch]", digiManager->GetNChannels(i), 0, digiManager->GetNChannels(i), nBin, eMin, eMax);
       hist2D[i]->SetChannelMap(true, digiManager->GetNChannels(i) < 20  ? 1 : 4);
@@ -289,6 +347,13 @@ SingleHistograms::SingleHistograms(DigiManager * digiManager, unsigned int nDigi
 
   layout->setStretch(0, 1);
   layout->setStretch(1, 6);
+
+  /// The state on disk IS the state we just loaded: whatever marking the construction pass
+  /// triggered (defaults, refresh widgets, the SetRateTimeBase seed below), the window must not
+  /// dirty-save itself open. master's line, same position; ours additionally has to cover the
+  /// P22 SetRateTimeBase(rateBaseMs) seed, which master's constructor does not do.
+  settingsDirty = false;
+  if( autoSaveTimer ) autoSaveTimer->stop();
 
   ClearInternalDataCount();
 
@@ -344,7 +409,11 @@ SingleHistograms::~SingleHistograms(){
     workerThread->wait();
   }
 
-  SaveSetting();
+  /// P21: the BLOCKING flush, not SaveSetting() -- the button's path is asynchronous by design
+  /// (build here, write on a one-shot thread so NFS never hitches the plots), and a destructor
+  /// must not return while a thread still holds `this`. flushSettingsBlocking() waits out any
+  /// write in flight and then owns the file. Master does the same, for the same reason.
+  flushSettingsBlocking();
 
   for( unsigned int i = 0; i < MaxNumberOfDigitizer; i++ ){
     for( int ch = 0; ch < MaxNumberOfChannel; ch++){
@@ -610,6 +679,10 @@ void SingleHistograms::EndHistogramEdit(){
   }
 
   suspendFilling = false;
+
+  /// P21: the geometry a rebin just moved IS what the settings file stores, so the save has to
+  /// follow. Emitted from LoadSetting's own Rebins too -- those are dropped by settingsLoading.
+  markSettingsDirty();
 }
 
 void SingleHistograms::SetPaneSource(int p, int d, int ch){
@@ -689,6 +762,7 @@ void SingleHistograms::SetPaneSource(int p, int d, int ch){
   /// callers that happen to do it today. These flags now gate the fill, so a caller that forgot
   /// would silently stop a channel accumulating -- a much worse failure than a redundant refresh.
   UpdateVisibilityFlags();
+  markSettingsDirty();   /// P21: pane sources are part of the saved layout
 }
 
 void SingleHistograms::PaneSelectionChanged(int p){
@@ -1036,6 +1110,10 @@ void SingleHistograms::SetRateTimeBase(int ms){
   /// windows silently disagree: the main window says "1 s", the monitor plots on its own 5 s, and
   /// the numbers on screen are not the same measurement.
   if( rateMonitor ) rateMonitor->SetTimeBase(rateBaseMs, false);   // do not echo back
+
+  /// P21: rateBaseMs is a persisted key ("rateMs"), so changing it dirties the file. Safe against
+  /// LoadSetting's own write-back because markSettingsDirty() drops marks while settingsLoading.
+  markSettingsDirty();
 }
 
 void SingleHistograms::startTimer(){
@@ -1098,6 +1176,7 @@ void SingleHistograms::SetInfluxOut(bool on){
   if( influxOut == on ) return;
   influxOut = on;
   if( rateMonitor ) rateMonitor->SetInflux( influx, influxDatabase, influxOut );
+  markSettingsDirty();   /// P21: influxOut is now a persisted key, not session-only (§2w debt)
 }
 
 QString SingleHistograms::TotalRateKey(int d, int ch) const{
@@ -1167,177 +1246,561 @@ void SingleHistograms::hideEvent(QHideEvent * event){
   windowVisible = false;
 }
 
-void SingleHistograms::SaveSetting(){
+//^======================================================== settings json (P21)
+//^ Ported from origin/master's TIP (the layer is `b275b6f`, finished by `9cf6f54`), with one
+//^ translation: master holds a `Digitizer2Gen ** digi` and calls `digi[i]->GetSerialNumber()`;
+//^ this branch goes through the broker abstraction (`digiManager->GetSerialNumber(i)`). Six call
+//^ sites, all mechanical. Everything else is master's, verbatim -- including the 2D "-2" guard-cell
+//^ convention, the geomSame/no-op Rebin guards and the gates-replaced-not-appended rule, each of
+//^ which carries its own comment explaining a bug it prevents.
+//^
+//^ TWO DEVIATIONS from master, both required by Ryan's ruling of 2026-12-17 (§10d-3):
+//^   1. the migrated .txt is REMOVED, not renamed to ".bak";
+//^   2. therefore the conversion REFUSES on any parse failure, and the removal happens only after
+//^      the json is verifiably on disk. With no .bak there is no undo, so both are load-bearing.
+QByteArray SingleHistograms::buildSettingsJson(){
   DebugPrint("%s", "SingleHistograms");
 
-  QFile file(settingPath );
+  QJsonObject root;
+  root["formatVersion"] = 2;
 
-  if (!file.exists()) {
-    // If the file does not exist, create it
-    if (!file.open(QIODevice::WriteOnly)) {
-      qWarning() << "Could not create file" << settingPath;
-    } else {
-      qDebug() << "File" << settingPath  << "created successfully";
-      file.close();
-    }
-  }
+  QJsonObject split;
+  split["rows"] = splitRows;
+  split["cols"] = splitCols;
+  root["split"] = split;
 
-  if( file.open(QIODevice::Text | QIODevice::WriteOnly) ){
+  QJsonObject refresh;
+  refresh["auto"] = chkAutoRefresh->isChecked();
+  refresh["ms"]   = (int)sbRefresh->value();
+  root["refresh"] = refresh;
 
-    for( unsigned int i = 0; i < nDigi; i++){
-      file.write(("======= " + QString::number(digiManager->GetSerialNumber(i)) + "\n").toStdString().c_str());
-      for( int ch = 0; ch < digiManager->GetNChannels(i) ; ch++){
-        QString a = QString::number(ch).rightJustified(2, ' ');
-        QString b = QString::number(hist[i][ch]->GetNBin()).rightJustified(6, ' ');
-        QString c = QString::number(hist[i][ch]->GetXMin()).rightJustified(6, ' ');
-        QString d = QString::number(hist[i][ch]->GetXMax()).rightJustified(6, ' ');
-        file.write( QString("%1 %2 %3 %4\n").arg(a).arg(b).arg(c).arg(d).toStdString().c_str() );
+  //^---- the rate time base is ONE global value (formatVersion 2), not per-channel (was v1).
+  root["rateMs"] = rateBaseMs;
+
+  //^---- the auto-save preference travels with the settings it controls
+  root["autoSave"] = ( chkAutoSave && chkAutoSave->isChecked() );
+  root["autoSaveMs"] = ( sbAutoSaveQuietMs ? (int) sbAutoSaveQuietMs->value() : 1500 );
+  root["influxOut"]  = influxOut;
+
+  //^---- spectra & gates, keyed by serial number (not board index), so they survive a
+  //^     change of digitizer enumeration order -- same convention as the legacy txt.
+  //^     The 2D geometry keeps the legacy -2 convention: the two guard cells Rebin() adds
+  //^     are stripped here and re-added by Rebin() on load.
+  QJsonArray digitizers;
+  for( unsigned int i = 0; i < nDigi; i++){
+    QJsonObject digiObj;
+    digiObj["serial"] = (int)digiManager->GetSerialNumber(i);
+
+    QJsonArray channels;
+    for( int ch = 0; ch < digiManager->GetNChannels(i); ch++){
+      Histogram1D * h = hist[i][ch];
+      if( !h ) continue;
+      QJsonObject co;
+      co["ch"]   = ch;
+      co["bins"] = h->GetNBin();
+      co["xMin"] = h->GetXMin();
+      co["xMax"] = h->GetXMax();
+
+      QJsonArray gates;
+      for( int k = 0; k < h->GateCount(); k++ ){
+        QJsonObject go;
+        go["id"]    = h->GateId(k);      // carries the RateStore key across restarts
+        go["name"]  = h->GateName(k);
+        go["low"]   = h->GateLow(k);
+        go["high"]  = h->GateHigh(k);
+        go["color"] = h->GateColor(k).name(QColor::HexRgb);   // picker-chosen; absent = palette
+        gates.append(go);
       }
-
-      QString a = QString::number(digiManager->GetNChannels(i)).rightJustified(2, ' ');
-      QString b = QString::number(hist2D[i]->GetXNBin()-2).rightJustified(6, ' ');
-      QString c = QString::number(hist2D[i]->GetXMin()).rightJustified(6, ' ');
-      QString d = QString::number(hist2D[i]->GetXMax()).rightJustified(6, ' ');
-      QString e = QString::number(hist2D[i]->GetYNBin()-2).rightJustified(6, ' ');
-      QString f = QString::number(hist2D[i]->GetYMin()).rightJustified(6, ' ');
-      QString g = QString::number(hist2D[i]->GetYMax()).rightJustified(6, ' ');
-      file.write( QString("%1 %2 %3 %4 %5 %6 %7\n").arg(a).arg(b).arg(c).arg(d).arg(e).arg(f).arg(g).toStdString().c_str() );
+      co["gates"] = gates;
+      channels.append(co);
     }
+    digiObj["channels"] = channels;
 
-    //^---- the split-grid layout. Sources are keyed by serial number, like the
-    //^     sections above, so they survive a change of digitizer enumeration order.
-    file.write("####### PANEL\n");
-    file.write( QString("ROWS_COLS %1 %2\n").arg(splitRows, 4).arg(splitCols, 4).toStdString().c_str() );
-    file.write( QString("REFRESH   %1 %2\n").arg(chkAutoRefresh->isChecked() ? 1 : 0, 4)
-                                            .arg((int)sbRefresh->value(), 4).toStdString().c_str() );
+    QJsonObject s2;
+    s2["nx"]   = hist2D[i]->GetXNBin() - 2;
+    s2["xMin"] = hist2D[i]->GetXMin();
+    s2["xMax"] = hist2D[i]->GetXMax();
+    s2["ny"]   = hist2D[i]->GetYNBin() - 2;
+    s2["yMin"] = hist2D[i]->GetYMin();
+    s2["yMax"] = hist2D[i]->GetYMax();
+    digiObj["spectrum2D"] = s2;
 
-    for( int p = 0; p < NumberOfPanes(); p++ ){
-      int sn = pane[p].digiID >= 0 ? digiManager->GetSerialNumber(pane[p].digiID) : -1;
-      file.write( QString("PANE      %1 %2 %3\n").arg(p, 4).arg(sn, 8).arg(pane[p].chID, 4).toStdString().c_str() );
-    }
-
-    file.write("##========== End of file\n");
-    file.close();
-
-    printf("Saved Histogram Settings to %s\n", settingPath.toStdString().c_str());
-  }else{
-    printf("%s|cannot open HistogramSettings.txt\n", __func__);
+    digitizers.append(digiObj);
   }
+  root["digitizers"] = digitizers;
 
+  //^---- the split-grid layout, sources keyed by SN like the sections above
+  QJsonArray panes;
+  for( int p = 0; p < NumberOfPanes(); p++ ){
+    QJsonObject po;
+    po["pane"]   = p;
+    po["serial"] = pane[p].digiID >= 0 ? (int)digiManager->GetSerialNumber(pane[p].digiID) : -1;
+    po["ch"]     = pane[p].chID;
+    panes.append(po);
+  }
+  root["panes"] = panes;
+
+  return QJsonDocument(root).toJson(QJsonDocument::Indented);
 }
 
+//^======================================================== auto save
+//^ tmp file + rename(2): the reader either sees the old file or the new one, never a
+//^ half-written document. Used by the writer thread AND the blocking flush.
+static bool writeSettingsFile(const QString & path, const QByteArray & data){
+  const QString tmp = path + ".tmp";
+  QFile f(tmp);
+  bool ok = f.open(QIODevice::WriteOnly) && f.write(data) == data.size();
+  f.flush();
+  f.close();
+  if( ok ) ok = ( 0 == ::rename( tmp.toLocal8Bit().constData(), path.toLocal8Bit().constData() ) );
+  if( !ok ) QFile::remove(tmp);
+  return ok;
+}
+
+//^ Save = build here (reads widgets), write on a one-shot thread (may be NFS). The manual
+//^ button lands here; markSettingsDirty()/the timer reach it through the same path.
+void SingleHistograms::SaveSetting(){
+  if( settingsDirty ){ settingsDirty = false; if( autoSaveTimer ) autoSaveTimer->stop(); }
+  writeJsonAsync( buildSettingsJson() );
+}
+
+void SingleHistograms::writeJsonAsync(const QByteArray & data){
+  if( fileWriterBusy.exchange(true) ){        // a write is in flight: coalesce, newest wins
+    filePendingData = data;
+    filePending = true;
+    return;
+  }
+  QThread * t = QThread::create([ this, path = settingPath, data ](){
+    const bool ok = writeSettingsFile( path, data );
+    QMetaObject::invokeMethod( this, [this, ok](){ onWriteDone(ok); }, Qt::QueuedConnection );
+  });
+  connect( t, &QThread::finished, t, &QObject::deleteLater );
+  t->start();
+}
+
+void SingleHistograms::onWriteDone(bool ok){
+  if( !ok ) printf("SaveSetting: FAILED to write %s\n", settingPath.toStdString().c_str());
+  else      printf("Saved Histogram Settings to %s\n",   settingPath.toStdString().c_str());
+  fileWriterBusy.store(false);
+  if( filePending ){
+    filePending = false;
+    const QByteArray d = filePendingData;
+    filePendingData.clear();
+    writeJsonAsync(d);
+  }
+}
+
+//^ Any settings-affecting change routes through here. Quiet-period debounce: flush 1.5 s
+//^ after the LAST mark, with a 5 s cap from the FIRST so endless editing still lands on
+//^ disk. When the checkbox is off the marks are simply dropped (button + dtor still save).
+void SingleHistograms::markSettingsDirty(){
+  if( settingsLoading ) return;   // LoadSetting's own restores must not re-dirty
+  if( !chkAutoSave || !chkAutoSave->isChecked() ) return;
+  if( !settingsDirty ){
+    settingsDirty = true;
+    dirtyClock.restart();
+    dirtyFirstMs = 0;
+    dirtyMarkMs  = 0;
+    if( autoSaveTimer && !autoSaveTimer->isActive() ) autoSaveTimer->start(250);
+  }else{
+    dirtyMarkMs = dirtyClock.elapsed();
+  }
+}
+
+//^ the autoSaveTimer tick (250 ms poll while dirty). Quiet = "wait time before Auto save"
+//^ spinbox; the cap, max(5 s, 2x quiet), bounds how long endless editing can postpone it.
+void SingleHistograms::autoSaveTick(){
+  if( !settingsDirty ) return;
+  const qint64 quiet = sbAutoSaveQuietMs ? (qint64) sbAutoSaveQuietMs->value() : 1500;
+  const qint64 cap   = qMax( 5000, 2 * quiet );
+  const qint64 now = dirtyClock.elapsed();
+  if( now - dirtyMarkMs >= quiet || now - dirtyFirstMs >= cap ){
+    settingsDirty = false;
+    if( autoSaveTimer ) autoSaveTimer->stop();
+    writeJsonAsync( buildSettingsJson() );
+  }
+}
+
+//^ Final state, always written, always synchronously: the last thing the window ever does
+//^ with its settings. Waits briefly for an in-flight async write, then owns the file.
+//^ Returns whether the file landed -- DEVIATION from master, which discards the result: the
+//^ legacy migration must not delete the .txt unless the .json provably exists.
+bool SingleHistograms::flushSettingsBlocking(){
+  settingsDirty = false;
+  if( autoSaveTimer ) autoSaveTimer->stop();
+  QElapsedTimer w; w.start();
+  while( fileWriterBusy.load() && w.elapsed() < 1000 ) QThread::msleep(2);
+  const QByteArray d = buildSettingsJson();
+  if( !writeSettingsFile(settingPath, d) ){
+    printf("%s|cannot write %s\n", __func__, settingPath.toStdString().c_str());
+    return false;
+  }
+  return true;
+}
+
+//^======================================================== LoadSetting (JSON)
+//^ The settings live in HistogramSettings.json (see buildSettingsJson for the schema). A legacy
+//^ HistogramSettings.txt is parsed by the frozen ApplyLegacyTxtSettings() below, migrated to
+//^ json, and -- per Ryan 2026-12-17 -- REMOVED rather than renamed to .bak. Apply order matters:
+//^ split FIRST (it creates the panes the PANE entries address), then refresh, then per-board
+//^ geometry/gates, then pane sources (fenced against the fill worker like every other
+//^ lastFilledIndex/Rebin touch). Each Rebin is wrapped in AboutToRebin/ReBinned, the same pair
+//^ the right-click menu emits, so a LoadSetting mid-run resizes the count arrays safely instead
+//^ of relying on the old "runs before the worker starts" assumption.
 void SingleHistograms::LoadSetting(){
   DebugPrint("%s", "SingleHistograms");
 
+  //^ Everything this function applies (Rebin, Clear/RestoreGate, SetPaneSource,
+  //^ SetRateTimeBase, refresh) is a markSettingsDirty() source; suppress marking for the
+  //^ whole load so opening the app never rewrites the file it just read. RAII: early
+  //^ returns (missing/corrupt file, migration) still clear it.
+  struct LoadGuard { SingleHistograms * s; ~LoadGuard(){ s->settingsLoading = false; } } _lg{this};
+  settingsLoading = true;
+
   QFile file(settingPath);
-
-  if( file.open(QIODevice::Text | QIODevice::ReadOnly) ){
-
-    QTextStream in(&file);
-    QString line = in.readLine();
-
-    int digiSN = 0;
-    int digiID = -1;
-    bool inPanelSection = false;
-
-    while ( !line.isNull() ){
-      if( line.contains("##========== ") ) break;
-      if( line.contains("//") ){
-        line = in.readLine(); // must advance, or this loop hangs the GUI
-        continue;
+  if( !file.exists() ){
+    QFile legacy(legacySettingPath);
+    if( legacy.exists() ){
+      //^ DEVIATION from master (which renames the txt to .bak and proceeds regardless): with no
+      //^ copy kept, BOTH halves must hold before the txt goes -- the parse must have reached its
+      //^ terminator, and the json must be verifiably on disk. Anything less keeps the txt and
+      //^ says so, because a bad read would otherwise cost the operator their layout with no undo.
+      QList<int> txtSerials;
+      if( !ApplyLegacyTxtSettings(legacy, &txtSerials) ){
+        printf("HistogramSettings: legacy txt did not parse completely -- NOT migrating, %s kept\n",
+               legacySettingPath.toStdString().c_str());
+        return;
       }
 
-      if( line.contains("####### PANEL") ){
-        inPanelSection = true;
-        digiID = -1;
-        line = in.readLine();
-        continue;
+      //^ The json is written from the BOARDS THAT ARE PRESENT NOW (buildSettingsJson loops nDigi).
+      //^ If the txt described a board that is not connected, that board's whole section -- its
+      //^ geometry, its gates, its panes -- has nowhere to go, and the json would be a SILENTLY
+      //^ SMALLER document than the txt it replaces. master survives this by keeping the .bak;
+      //^ with no .bak (Ryan 2026-12-17) it is unrecoverable, so refuse and say which board.
+      //^ This is not only a migration concern: it is what stops a test or a headless run -- which
+      //^ opens with no board at all -- from flattening an operator's layout to an empty json and
+      //^ then deleting the file that held it.
+      QString missing;
+      for( int sn : txtSerials ){
+        bool present = false;
+        for( unsigned int i = 0; i < nDigi; i++ )
+          if( sn == (int)digiManager->GetSerialNumber(i) ){ present = true; break; }
+        if( !present ) missing += (missing.isEmpty() ? "" : ", ") + QString::number(sn);
+      }
+      if( !missing.isEmpty() ){
+        printf("HistogramSettings: legacy txt names serial %s which is NOT connected -- NOT migrating, %s kept\n",
+               missing.toStdString().c_str(), legacySettingPath.toStdString().c_str());
+        return;
       }
 
-      if( line.contains("======= ") ){
-        inPanelSection = false;
-        digiSN = line.mid(7).toInt();
+      if( !flushSettingsBlocking() ){        // SYNC: the json must exist before the txt is removed
+        printf("HistogramSettings: json flush failed -- NOT migrating, %s kept\n",
+               legacySettingPath.toStdString().c_str());
+        return;
+      }
+      if( QFile::remove(legacySettingPath) )
+        printf("HistogramSettings: migrated legacy txt to json, legacy removed\n");
+      else
+        printf("HistogramSettings: migrated legacy txt to json (legacy remove FAILED, json now wins)\n");
+    }
+    return;
+  }
 
-        digiID = -1;
+  if( !file.open(QIODevice::ReadOnly) ){
+    printf("%s|cannot open %s\n", __func__, settingPath.toStdString().c_str());
+    return;
+  }
+  const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+  file.close();
+  if( !doc.isObject() ){
+    printf("%s|%s is not a JSON object -- starting with defaults\n", __func__, settingPath.toStdString().c_str());
+    return;
+  }
+  const QJsonObject root = doc.object();
+
+  //^---- split, then refresh
+  const QJsonObject split = root["split"].toObject();
+  if( !split.isEmpty() ) ApplySplit( split["rows"].toInt(1), split["cols"].toInt(1), false );
+
+  const QJsonObject refresh = root["refresh"].toObject();
+  if( !refresh.isEmpty() ){
+    bool oldFlag = isSignalSlotActive;
+    isSignalSlotActive = false;
+    chkAutoRefresh->setChecked( refresh["auto"].toBool(true) );
+    sbRefresh->setValue( refresh["ms"].toInt(SingleHistogramFillingTime) );
+    isSignalSlotActive = oldFlag;
+  }
+
+  //^---- the rate time base: v2 stores ONE global value; a v1 file kept it per channel --
+  //^     there, the LONGEST window wins, so nothing that was integrated is under-retained.
+  int baseMs = root["rateMs"].toInt(-1);
+  if( baseMs <= 0 ){
+    for( const QJsonValue & dv : root["digitizers"].toArray() ){
+      for( const QJsonValue & cv : dv.toObject()["channels"].toArray() )
+        baseMs = qMax( baseMs, cv.toObject()["rateMs"].toInt(0) );
+    }
+  }
+  if( baseMs > 0 ) SetRateTimeBase( baseMs );
+
+  //^---- the auto-save preference travels with the file (absent = on). The signal guard
+  //^     keeps this write-back from marking the settings dirty the moment they were read.
+  influxOut = root["influxOut"].toBool( influxOut );
+  if( rateMonitor ) rateMonitor->SetInflux( influx, influxDatabase, influxOut );
+
+  if( chkAutoSave ){
+    bool oldFlag = isSignalSlotActive;
+    isSignalSlotActive = false;
+    chkAutoSave->setChecked( root["autoSave"].toBool(true) );
+    if( sbAutoSaveQuietMs ){
+      sbAutoSaveQuietMs->setValue( root["autoSaveMs"].toInt(1500) );
+      sbAutoSaveQuietMs->setEnabled( chkAutoSave->isChecked() );
+    }
+    isSignalSlotActive = oldFlag;
+  }
+
+  //^---- per-board geometry + gates
+  const QJsonArray digitizers = root["digitizers"].toArray();
+  for( const QJsonValue & dv : digitizers ){
+    const QJsonObject dObj = dv.toObject();
+    const int sn = dObj["serial"].toInt(-1);
+    int d = -1;
+    for( unsigned int i = 0; i < nDigi; i++ ) if( sn == (int)digiManager->GetSerialNumber(i) ){ d = i; break; }
+    if( d < 0 ) continue;   // a board that is not present now: skip its whole section
+
+    const QJsonArray channels = dObj["channels"].toArray();
+    for( const QJsonValue & cv : channels ){
+      const QJsonObject co = cv.toObject();
+      const int ch = co["ch"].toInt(-1);
+      if( ch < 0 || ch >= digiManager->GetNChannels(d) ) continue;
+      Histogram1D * h = hist[d][ch];
+      if( !h ) continue;
+
+      const int    bins = co["bins"].toInt(h->GetNBin());
+      const double lo   = co["xMin"].toDouble(h->GetXMin());
+      const double hi   = co["xMax"].toDouble(h->GetXMax());
+      //^---- Rebin only when the geometry actually moved: Rebin() zeroes the plot and
+      //^     EndHistogramEdit() resizes (zeroing) the count arrays, so an unconditional
+      //^     re-apply on every window reopen threw away accumulated counts that came from
+      //^     the same file we saved. JSON doubles round-trip exactly, so == is the right
+      //^     test; the constructor pass sees defaults and rebin still runs there.
+      const bool geomSame = ( bins == h->GetNBin() ) && ( lo == h->GetXMin() ) && ( hi == h->GetXMax() );
+      if( bins > 0 && hi > lo && !geomSame ){
+        emit h->AboutToRebin();
+        h->Rebin(bins, lo, hi);
+        emit h->ReBinned();
+      }
+      //^---- (v1 "rateMs" is gone: the time base is global, applied above.)
+
+      //^---- The gates are REPLACED, not appended. MainWindow::OpenSingleHistograms() runs this on
+      //^     an already-populated window whose gates came from a previous LoadSetting, and
+      //^     RestoreGate() always creates -- without this clear every reopen doubles the list
+      //^     (a real file once held Gate-6/Gate-8 twice). ClearGates() emits GateDeleted per
+      //^     gate, so the dropped RateStore histories go with them and the monitor picker
+      //^     loses them on its next refresh.
+      //^     An identical gate list is left ALONE: clearing also drops the store histories,
+      //^     and the reopened window would restart every gate rate from (gathering...).
+      const QJsonArray fileGates = co["gates"].toArray();
+      bool gatesSame = ( fileGates.size() == h->GateCount() );
+      for( int k = 0; k < fileGates.size() && gatesSame; k++ ){
+        const QJsonObject go = fileGates[k].toObject();
+        // a pre-colour file carries no "color": compare against the palette it rendered with
+        const QString colSaved = go.contains("color") ? go["color"].toString()
+                                                      : Histogram1D::gateColor( go["id"].toInt(-2) ).name( QColor::HexRgb );
+        gatesSame = go["id"].toInt(-2)    == h->GateId(k)
+                 && go["name"].toString() == h->GateName(k)
+                 && go["low"].toDouble()  == h->GateLow(k)
+                 && go["high"].toDouble() == h->GateHigh(k)
+                 && colSaved.compare( h->GateColor(k).name(QColor::HexRgb), Qt::CaseInsensitive ) == 0;
+      }
+      if( !gatesSame ){
+        h->ClearGates();
+        for( const QJsonValue & gv : fileGates ){
+          const QJsonObject go = gv.toObject();
+          h->RestoreGate( go["id"].toInt(-1), go["name"].toString(),
+                          go["low"].toDouble(), go["high"].toDouble(),
+                          go["color"].toString() );
+        }
+        // Rebin + Clear/Restore redraw themselves per step, but the PUBLISHED curve still
+        // shows the old geometry until the next tick -- which never comes with ACQ stopped.
+        h->replot();
+      }
+    }
+
+    const QJsonObject s2 = dObj["spectrum2D"].toObject();
+    if( !s2.isEmpty() && hist2D[d] ){
+      //^---- same no-op guard as the 1D geometry above (keep the accumulated 2D counts)
+      const bool same2D = s2["nx"].toInt(-2)    == hist2D[d]->GetXNBin() - 2
+                       && s2["xMin"].toDouble() == hist2D[d]->GetXMin()
+                       && s2["xMax"].toDouble() == hist2D[d]->GetXMax()
+                       && s2["ny"].toInt(-2)    == hist2D[d]->GetYNBin() - 2
+                       && s2["yMin"].toDouble() == hist2D[d]->GetYMin()
+                       && s2["yMax"].toDouble() == hist2D[d]->GetYMax();
+      if( !same2D ){
+        emit hist2D[d]->AboutToRebin();
+        hist2D[d]->Rebin( s2["nx"].toInt(1),  s2["xMin"].toDouble(0.),   s2["xMax"].toDouble(1.),
+                          s2["ny"].toInt(1),  s2["yMin"].toDouble(0.),   s2["yMax"].toDouble(1.) );
+        emit hist2D[d]->ReBinned();
+        hist2D[d]->replot();   // same idle-canvas argument as the 1D loop
+      }
+    }
+  }
+
+  //^---- pane sources, fenced like every other GUI-thread write of lastFilledIndex
+  const QJsonArray panes = root["panes"].toArray();
+  for( const QJsonValue & pv : panes ){
+    const QJsonObject po = pv.toObject();
+    const int p  = po["pane"].toInt(-1);
+    const int sn = po["serial"].toInt(-1);
+    const int ch = po["ch"].toInt(-1);
+    if( p < 0 || p >= NumberOfPanes() ) continue;
+
+    int d = -1;
+    for( unsigned int i = 0; i < nDigi; i++ ) if( sn == (int)digiManager->GetSerialNumber(i) ){ d = i; break; }
+
+    suspendFilling = true;
+    WaitForFillToDrain();
+    SetPaneSource(p, d, ch);
+    suspendFilling = false;
+  }
+
+  // Gates were (re)created/restored above and each announces its key; make sure the monitor
+  // picker reflects them even if it was already open when this file was reloaded.
+  if( rateMonitor ) rateMonitor->RefreshStorePicker();
+}
+
+//^======================================================== legacy txt reader (frozen)
+//^ Kept verbatim from the pre-JSON LoadSetting for the one-time migration. Do not extend;
+//^ new fields go into the JSON reader/writer above.
+//^ Returns whether the file PARSED COMPLETELY -- DEVIATION from master (void): the migration
+//^ deletes this file, so it has to know whether it read a whole one. A txt truncated by a crash
+//^ mid-write, or one that never reaches the `##==========` terminator our writer emits, returns
+//^ false and is left in place.
+bool SingleHistograms::ApplyLegacyTxtSettings(QFile & file, QList<int> * seenSerial){
+
+  if( !file.open(QIODevice::Text | QIODevice::ReadOnly) ){
+    printf("%s|cannot open HistogramSettings.txt\n", __func__);
+    return false;
+  }
+
+  bool sawTerminator = false;
+
+  QTextStream in(&file);
+  QString line = in.readLine();
+
+  int digiSN = 0;
+  int digiID = -1;
+  bool inPanelSection = false;
+
+  while ( !line.isNull() ){
+    if( line.contains("##========== ") ){ sawTerminator = true; break; }
+    if( line.contains("//") ){
+      line = in.readLine(); // must advance, or this loop hangs the GUI
+      continue;
+    }
+
+    if( line.contains("####### PANEL") ){
+      inPanelSection = true;
+      digiID = -1;
+      line = in.readLine();
+      continue;
+    }
+
+    if( line.contains("======= ") ){
+      inPanelSection = false;
+      digiSN = line.mid(7).toInt();
+      if( seenSerial && !seenSerial->contains(digiSN) ) seenSerial->append(digiSN);
+
+      digiID = -1;
+      for( unsigned int i = 0; i < nDigi; i++){
+        if( digiSN == (int)digiManager->GetSerialNumber(i) ) {
+          digiID = i;
+          break;
+        }
+      }
+      line = in.readLine();
+      continue;
+    }
+
+    QStringList list = line.split(QRegularExpression("\\s+"));
+    list.removeAll("");
+
+    if( inPanelSection ){
+      //^---- the split-grid layout, written by SaveSetting()
+      if( list.count() == 3 && list[0] == "ROWS_COLS" ){
+        ApplySplit(list[1].toInt(), list[2].toInt(), false); // sources come from the PANE lines
+      }
+
+      if( list.count() == 3 && list[0] == "REFRESH" ){
+        bool oldFlag = isSignalSlotActive;
+        isSignalSlotActive = false;
+        chkAutoRefresh->setChecked( list[1].toInt() != 0 );
+        sbRefresh->setValue( list[2].toInt() );
+        isSignalSlotActive = oldFlag;
+      }
+
+      if( list.count() == 4 && list[0] == "PANE" ){
+        int p  = list[1].toInt();
+        int sn = list[2].toInt();
+        int ch = list[3].toInt();
+
+        if( seenSerial && sn >= 0 && !seenSerial->contains(sn) ) seenSerial->append(sn);
+
+        int d = -1;
         for( unsigned int i = 0; i < nDigi; i++){
-          if( digiSN == (int)digiManager->GetSerialNumber(i) ) {
-            digiID = i;
+          if( sn == (int)digiManager->GetSerialNumber(i) ) {
+            d = i;
             break;
           }
         }
-        line = in.readLine();
-        continue;
-      }
 
-      QStringList list = line.split(QRegularExpression("\\s+"));
-      list.removeAll("");
-
-      if( inPanelSection ){
-        //^---- the split-grid layout, written by SaveSetting()
-        if( list.count() == 3 && list[0] == "ROWS_COLS" ){
-          ApplySplit(list[1].toInt(), list[2].toInt(), false); // sources come from the PANE lines
+        if( 0 <= p && p < NumberOfPanes() ){
+          suspendFilling = true;
+          WaitForFillToDrain();
+          SetPaneSource(p, d, ch);
+          suspendFilling = false;
         }
-
-        if( list.count() == 3 && list[0] == "REFRESH" ){
-          bool oldFlag = isSignalSlotActive;
-          isSignalSlotActive = false;
-          chkAutoRefresh->setChecked( list[1].toInt() != 0 );
-          sbRefresh->setValue( list[2].toInt() );
-          isSignalSlotActive = oldFlag;
-        }
-
-        if( list.count() == 4 && list[0] == "PANE" ){
-          int p  = list[1].toInt();
-          int sn = list[2].toInt();
-          int ch = list[3].toInt();
-
-          int d = -1;
-          for( unsigned int i = 0; i < nDigi; i++){
-            if( sn == (int)digiManager->GetSerialNumber(i) ) {
-              d = i;
-              break;
-            }
-          }
-
-          if( 0 <= p && p < NumberOfPanes() ){
-            suspendFilling = true;
-            WaitForFillToDrain();
-            SetPaneSource(p, d, ch);
-            suspendFilling = false;
-          }
-        }
-
-        line = in.readLine();
-        continue;
-      }
-
-      if( digiID >= 0 && !list.isEmpty() ){
-
-        QVector<float> data;
-        for( int i = 0; i < list.count(); i++){
-          data.push_back(list[i].toFloat());
-        }
-
-        if( 0 <= data[0] && data[0] < digiManager->GetNChannels(digiID) && data.size() >= 4 ){
-          hist[digiID][int(data[0])]->Rebin(data[1], data[2], data[3]);
-        }
-
-        if( int(data[0]) == digiManager->GetNChannels(digiID) && data.size() == 7 ){
-          hist2D[digiID]->Rebin(int(data[1]), data[2], data[3], int(data[4]), data[5], data[6]);
-        }
-
       }
 
       line = in.readLine();
+      continue;
     }
 
-  }else{
+    if( digiID >= 0 && !list.isEmpty() ){
 
-    printf("%s|cannot open HistogramSettings.txt\n", __func__);
+      QVector<float> data;
+      for( int i = 0; i < list.count(); i++){
+        data.push_back(list[i].toFloat());
+      }
 
+      /// Size first, so each guard stands on its own rather than leaning on the isEmpty() above.
+      if( data.size() >= 4 && 0 <= data[0] && data[0] < digiManager->GetNChannels(digiID) ){
+        Histogram1D * hh = hist[digiID][int(data[0])];
+        /// Fenced exactly like the JSON reader's Rebins. Today this only ever runs from the
+        /// constructor (worker not started yet), but an unfenced Rebin() frees the yList the
+        /// fill worker indexes -- the pair below is what makes the call site safe in principle.
+        if( hh ){ emit hh->AboutToRebin(); hh->Rebin(data[1], data[2], data[3]); emit hh->ReBinned(); }
+      }
+
+      if( data.size() == 7 && int(data[0]) == digiManager->GetNChannels(digiID) ){
+        emit hist2D[digiID]->AboutToRebin();
+        hist2D[digiID]->Rebin(int(data[1]), data[2], data[3], int(data[4]), data[5], data[6]);
+        emit hist2D[digiID]->ReBinned();
+      }
+
+    }
+
+    line = in.readLine();
   }
 
+  file.close();
+  return sawTerminator;
 }
+
+void SingleHistograms::closeEvent(QCloseEvent * event){
+  if( rateMonitor ) rateMonitor->close();
+  QMainWindow::closeEvent(event);
+}
+
 
 QVector<int> SingleHistograms::generateNonRepeatedCombination(int size) {
   QVector<int> combination;

@@ -99,6 +99,30 @@ public:
   void LoadSetting();
   void SaveSetting();
 
+  /// ------------------------------------------------------------ settings json (P21)
+  /// Ported from master's tip (`b275b6f` introduced the layer, `9cf6f54` finished it), with the
+  /// broker abstraction translated in: master calls `digi[i]->`, we call `digiManager->Get*(i,)`.
+  /// The saved format is HistogramSettings.**json**; a legacy .txt is migrated once and REMOVED
+  /// -- see LoadSetting's migration branch, which is a deliberate deviation from master's
+  /// `legacy.rename(... .bak)` (Ryan, 2026-12-17).
+  /// The write is built on the GUI thread and flushed on a one-shot thread, so NFS never hitches
+  /// the plots; the dtor and the migration use the BLOCKING flush because they must not return
+  /// before the file is durable.
+  QByteArray buildSettingsJson();
+  void writeJsonAsync(const QByteArray & data);
+  void onWriteDone(bool ok);
+  void markSettingsDirty();
+  void autoSaveTick();
+  /// false = the file could not be written. Master ignores its own failure beyond a printf; the
+  /// migration needs to know, because it must not delete the txt unless the json landed.
+  bool flushSettingsBlocking();
+  /// The frozen pre-json .txt reader. Returns false if the file could not be read OR never
+  /// reached its `##==========` terminator -- i.e. a truncated or corrupt file. The migration
+  /// refuses to delete the txt on false, because with no .bak there is no undo.
+  /// `seenSerial` collects every serial number the file NAMED, so the caller can prove the json
+  /// it is about to write can actually represent what the txt held (see LoadSetting's migration).
+  bool ApplyLegacyTxtSettings(QFile & file, QList<int> * seenSerial = nullptr);
+
   void SetMaxFillTime(unsigned short milliSec) { maxFillTimeinMilliSec = milliSec;}
   unsigned short GetMaxFillTime() const {return maxFillTimeinMilliSec;};
 
@@ -218,6 +242,27 @@ private:
   int replotCounter;
 
   QString settingPath;
+  /// the pre-json file, read ONCE by the migration and then removed (not renamed -- see above)
+  QString legacySettingPath;
+
+  /// ------------------------------------------------------------ auto save (P21)
+  /// Debounce: markSettingsDirty() records when the last change happened; autoSaveTick() is a
+  /// 250 ms poll that writes once the edits go quiet for sbAutoSaveQuietMs, with a
+  /// max(5 s, 2x quiet) cap so endless editing still lands on disk.
+  QCheckBox * chkAutoSave = nullptr;
+  RSpinBox  * sbAutoSaveQuietMs = nullptr;
+  QTimer    * autoSaveTimer = nullptr;
+  bool settingsDirty = false;
+  /// true only while LoadSetting() is applying the file it just read -- those applications are
+  /// themselves markSettingsDirty() sources, and opening the app must not rewrite its own file.
+  bool settingsLoading = false;
+  QElapsedTimer dirtyClock;
+  qint64 dirtyFirstMs = 0;
+  qint64 dirtyMarkMs  = 0;
+  /// one writer at a time; a second request COALESCES to the newest payload rather than racing
+  std::atomic<bool> fileWriterBusy{false};
+  bool filePending = false;
+  QByteArray filePendingData;
 
   unsigned short maxFillTimeinMilliSec;
 
@@ -255,6 +300,10 @@ protected:
   /// Keep windowVisible in step without the worker having to call isVisible() itself.
   void showEvent(QShowEvent * event) override;
   void hideEvent(QHideEvent * event) override;
+  /// master's: closing the histogram window closes its monitor, so the two cannot diverge into a
+  /// hidden window still sampling. (hideEvent already stopped the timers -- this is the window
+  /// itself going away.)
+  void closeEvent(QCloseEvent * event) override;
 
 };
 
