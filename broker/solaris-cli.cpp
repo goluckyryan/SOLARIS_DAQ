@@ -997,8 +997,15 @@ static int ExecuteCommand(const std::string& line, BrokerClient& client, bool ec
   else if (cmd == "load-settings") {
     if (tok.size() < 2) { printf("Usage: load-settings <digi> [file]\n"); return 0; }
     std::string fn = (tok.size() > 2) ? tok[2] : "";
-    client.LoadSettingsFile(atoi(tok[1].c_str()), fn);
-    printf("OK\n");
+    /// LOAD-SILENT, fourth site. LoadSettingsFile() used to return void, so this printed "OK" for
+    /// a load the broker had refused -- and an operator driving the board from the CLI has no panel
+    /// to catch it with. Now that the answer exists, print it.
+    if( client.LoadSettingsFile(atoi(tok[1].c_str()), fn) ){
+      printf("OK\n");
+    }else{
+      printf("FAIL: %s\n", client.GetLastError().empty() ? "no error string"
+                                                         : client.GetLastError().c_str());
+    }
   }
   else if (cmd == "subscribe") {
     int seconds = (tok.size() > 1) ? atoi(tok[1].c_str()) : 10;

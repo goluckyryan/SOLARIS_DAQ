@@ -516,13 +516,30 @@ void DigiManager::ApplyParamToCache(int d, const std::string& path, const std::s
   digi[d]->SetSettingValueFromPath(path, value);
 }
 
-void DigiManager::LoadSettings(int d, const std::string& fileName) {
-  if (d < 0 || d >= nDigi) return;
+bool DigiManager::LoadSettings(int d, const std::string& fileName, std::string* why) {
+  auto refuse = [&](const std::string& m){ if (why) *why = m; return false; };
+  if (d < 0 || d >= nDigi) return refuse("digitizer index out of range");
+
   if (mode == Mode::Standalone) {
-    if (digi[d]) digi[d]->LoadSettingsFromFile(fileName.empty() ? NULL : fileName.c_str());
-  } else {
-    if (client && client->IsConnected()) client->LoadSettingsFile(d, fileName);
+    if (!digi[d]) return refuse("no digitizer object");
+    /// The dummy is the case the panel used to silently "succeed" on. Its LoadSettingsFromFile()
+    /// parses the file, fills the in-memory tables and returns true -- and its one board write is
+    /// `if (readWrite == "2" && isConnected)`, which a dummy never satisfies (SetDummy does not set
+    /// it). Reporting that as a load would be the original lie, just moved up a layer.
+    if (digi[d]->IsDummy())
+      return refuse("this process holds a dummy, not the board -- the file was parsed into local memory only");
+    if (!digi[d]->LoadSettingsFromFile(fileName.empty() ? NULL : fileName.c_str()))
+      return refuse("LoadSettingsFromFile failed (file unreadable?)");
+    return true;
   }
+
+  if (!client || !client->IsConnected()) return refuse("not connected to the broker");
+  /// The broker holds the only CAEN handle, so the WRITE happens there. It answers OK or ERROR and
+  /// CheckOK already captured the reason -- LoadSettingsFile used to discard it, which is the other
+  /// half of the bug: the broker DID report failure and nothing downstream looked.
+  if (client->LoadSettingsFile(d, fileName)) return true;
+  return refuse("broker refused: " + (client->GetLastError().empty() ? std::string("no error string")
+                                                                     : client->GetLastError()));
 }
 
 void DigiManager::SetSettingFileName(int d, const std::string& fileName) {

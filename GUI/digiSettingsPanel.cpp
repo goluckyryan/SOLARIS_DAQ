@@ -2495,12 +2495,29 @@ void DigiSettingsPanel::LoadSettings(){
   /// The whole file is one change-log entry: LoadSettingsFromFile writes every line and then
   /// re-reads memory, so the group's comparison lists exactly what the load moved. A file can
   /// touch dozens of settings -- the summary goes on screen, the full list to the log file. P36.
+  /// P36's before/after diff is what made the old bug visible; the group is kept, with a caveat.
+  /// In BROKER MODE the writes happen in the BROKER process, so no group is begun where the writes
+  /// land and the diff has nothing to compare -- the entry degrades from WRONG (it used to list the
+  /// file's values as if the board had taken them, from this process's dummy) to EMPTY. That is the
+  /// deliberate trade: shipping a per-parameter changelog across the wire protocol for a bulk
+  /// operation that already triggers a full refetch is the wrong way round. update_from_master.md 10d-4.
   Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(ID), "Load settings file " + fileName.toStdString());
-  if( digiManager->GetDigitizer(ID) && digiManager->GetDigitizer(ID)->LoadSettingsFromFile(fileName.toStdString().c_str()) ){
+
+  /// ROUTED THROUGH DigiManager ON PURPOSE (LOAD-SILENT). This used to call
+  /// GetDigitizer(ID)->LoadSettingsFromFile() -- the LOCAL object -- which in broker mode is a
+  /// dummy that never touches the board yet still returned true, so the panel reported success and
+  /// the next ReadAllSettings silently reverted everything. DigiManager::LoadSettings has always
+  /// had the broker branch; it just was not being used.
+  std::string why;
+  if( digiManager->LoadSettings(ID, fileName.toStdString(), &why) ){
     UpdatePanelFromMemory();
     UpdateOtherPanels();
   }else{
-    SendLogMsg("<font style=\"color:red;\">Fail to load settings file <b>" + fileName + "</b> for Digi-" + QString::number(digiManager->GetSerialNumber(ID)) + "</font>");
+    /// The reason is printed, not just "fail": with the fix in place the common honest answer is
+    /// "this process holds a dummy", which is worth the operator seeing rather than a red word.
+    SendLogMsg("<font style=\"color:red;\">Fail to load settings file <b>" + fileName +
+               "</b> for Digi-" + QString::number(digiManager->GetSerialNumber(ID)) +
+               ": " + QString::fromStdString(why).toHtmlEscaped() + "</font>");
   }
 
 }

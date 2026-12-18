@@ -101,7 +101,9 @@ public:
   /// them to its local dummy cache. Empty on error.
   std::vector<std::pair<std::string, std::string>> ReadAllSettings(int digiIndex);
   void SaveSettingsFile(int digiIndex, const std::string& fileName = "");
-  void LoadSettingsFile(int digiIndex, const std::string& fileName = "");
+  /// false = the broker REFUSED (or the reply was malformed); see GetLastError(). Was void, so
+  /// a refused load was indistinguishable from a successful one by every caller. LOAD-SILENT.
+  bool LoadSettingsFile(int digiIndex, const std::string& fileName = "");
 
   //=== Lifecycle
   bool Ping();

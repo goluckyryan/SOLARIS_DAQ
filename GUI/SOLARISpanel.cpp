@@ -764,12 +764,20 @@ void SOLARISpanel::LoadSettings(){
 
     //*------ search for settings_XXXX.dat
     QString settingFile = digiSettingPath + "/settings_" + QString::number(digiManager->GetSerialNumber(i)) + ".dat";
-    if( digiManager->GetDigitizer(i) && digiManager->GetDigitizer(i)->LoadSettingsFromFile(settingFile.toStdString().c_str()) ){
+    /// Same routing as DigiSettingsPanel::LoadSettings (LOAD-SILENT): this used to hit the LOCAL
+    /// digitizer object, which in broker mode is a dummy that parses the file into its own memory,
+    /// never writes the board, and returns true -- so this branch logged "done settings." for a load
+    /// the board never received. The else-branch text ("Unable to found") was also wrong for every
+    /// non-missing-file failure, which is why the reason is now printed instead of inferred.
+    std::string why;
+    if( digiManager->LoadSettings(i, settingFile.toStdString(), &why) ){
       SendLogMsg("Found setting file <b>" + settingFile + "</b> and loading. please wait.");
       digiManager->SetSettingFileName(i, settingFile.toStdString());
       SendLogMsg("done settings.");
     }else{
-      SendLogMsg("<font style=\"color: red;\">Unable to found setting file <b>" + settingFile + "</b>. </font>");
+      SendLogMsg("<font style=\"color: red;\">Setting file <b>" + settingFile +
+                 "</b> not loaded for Digi-" + QString::number(digiManager->GetSerialNumber(i)) +
+                 ": " + QString::fromStdString(why).toHtmlEscaped() + "</font>");
       digiManager->SetSettingFileName(i, "");
     }
     

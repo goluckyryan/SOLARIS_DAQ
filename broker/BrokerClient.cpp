@@ -381,12 +381,15 @@ void BrokerClient::SaveSettingsFile(int digiIndex, const std::string& fileName) 
   CheckOK(SendRequest(req));
 }
 
-void BrokerClient::LoadSettingsFile(int digiIndex, const std::string& fileName) {
+bool BrokerClient::LoadSettingsFile(int digiIndex, const std::string& fileName) {
   std::vector<uint8_t> req;
   PackHeader(req, REQ_LOAD_SETTINGS_FILE);
   PackU8(req, static_cast<uint8_t>(digiIndex));
   PackString(req, fileName);
-  CheckOK(SendRequest(req));
+  /// CheckOK already parsed the broker's answer and put its reason in lastError -- the result was
+  /// simply thrown away here, which is half of why LOAD-SILENT could exist: the broker DID report
+  /// a failure and nothing downstream looked.
+  return CheckOK(SendRequest(req));
 }
 
 //^============================================ Lifecycle

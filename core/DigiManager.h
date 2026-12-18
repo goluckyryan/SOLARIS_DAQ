@@ -65,7 +65,18 @@ public:
 
   //=== Settings ===
   void        SaveSettings(int digi, const std::string& fileName);
-  void        LoadSettings(int digi, const std::string& fileName);
+  /// false = THE BOARD WAS NOT TOLD, with the reason in `why`. Was void.
+  /// LOAD-SILENT: the settings panel used to call the LOCAL digitizer object's
+  /// LoadSettingsFromFile() directly, which in broker mode is a dummy whose only board write is
+  /// guarded by `&& isConnected` -- so memory took the new values, the board kept the old ones,
+  /// the call returned true, and the GUI reported "Loaded settings file ...". Measured: a file
+  /// with ch0 DCOffset 50.001 loaded over a board set to 25 left the board at 25.000 while the
+  /// dummy cache said 50.001. Route through HERE instead, which has always had a broker branch.
+  ///
+  /// A DUMMY returns false on purpose -- it cannot write a board -- so callers must not treat a
+  /// dummy's "failure" as a regression. The pure-cache round trip is still testable by calling
+  /// Digitizer2Gen::LoadSettingsFromFile() directly, which is what check_ch_setting_table does.
+  bool        LoadSettings(int digi, const std::string& fileName, std::string* why = nullptr);
   void        SetSettingFileName(int digi, const std::string& fileName);
   std::string GetSettingFileName(int digi) const;
 

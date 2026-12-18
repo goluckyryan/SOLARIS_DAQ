@@ -1007,12 +1007,18 @@ void MainWindow::OpenDigitizers(){
         QString settingFile = expDataPath + "/Settings/setting_"
                             + QString::number(digiManager->GetSerialNumber(idx)) + "_"
                             + QString::fromStdString(digiManager->GetFPGAType(idx).substr(4)) + ".dat";
-        digiManager->LoadSettings(idx, settingFile.toStdString());
-        if( QFile::exists(settingFile) ){
+        /// LOAD-SILENT, third site. This one ALREADY routed through DigiManager -- so it was never
+        /// the silent-write bug -- but it threw the answer away and reported success from
+        /// QFile::exists(), i.e. "the file is on disk" rather than "the board took it". Those are
+        /// different claims and only one of them is about the board. The reason is now logged.
+        std::string why;
+        const bool loaded = digiManager->LoadSettings(idx, settingFile.toStdString(), &why);
+        if( loaded ){
           LogMsg("Found setting file <b>" + settingFile + "</b> and loading.");
           digiManager->SetSettingFileName(idx, settingFile.toStdString());
         }else{
-          LogMsg("<font style=\"color: red;\">Unable to find setting file <b>" + settingFile + "</b>. </font>");
+          LogMsg("<font style=\"color: red;\">Setting file <b>" + settingFile +
+                 "</b> not loaded: " + QString::fromStdString(why).toHtmlEscaped() + "</font>");
           digiManager->SetSettingFileName(idx, "");
         }
 
