@@ -3016,11 +3016,26 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
 
   connect(spb, &RSpinBox::valueChanged, this, [=](){ 
     if( !enableSignalSlot ) return; 
+    /// The user typed a value, so this box is no longer showing the "channels differ" placeholder.
+    /// Cleared here rather than compared by value: -1 is a LEGAL setting for some parameters, so
+    /// "is it -1" cannot distinguish a placeholder from a real value. master:d1236b7.
+    spb->setProperty("mixed", false);
     spb->setStyleSheet("color:blue;");
   });
   connect(spb, &RSpinBox::returnPressed, this, [=](){
     if( !enableSignalSlot ) return;
-    //printf("%s %d  %d \n", para.GetPara().c_str(), index, spb->value());
+    /// The "all channels" box shows a placeholder while the channels differ. Writing that would set
+    /// EVERY channel to it -- measured live on VX2745 SN 32575 before this guard existed: with ch0 at
+    /// 60 % and ch1 at 40 %, pressing Enter on the blanked DC_Offset master box sent
+    /// "/ch/0..63/par/DCOffset" = 0 (ClampToRange maps the -1 placeholder to the parameter's minimum
+    /// of 0) and all 64 channels went to 0.000. The old guard here tested `value() == -999`, which
+    /// nothing ever SETS -- the blank is -1 -- so it could not fire. master:d1236b7.
+    if( isMaster && spb->property("mixed").toBool() ){
+      SendLogMsg("Digi-" + QString::number(digiManager->GetSerialNumber(ID)) + "|"
+                 + QString::fromStdString(para.GetPara())
+                 + ", CH:All | channels differ, type a value first. Nothing written.");
+      return;
+    }
     if( spb->decimals() == 0 && spb->singleStep() != 1) {
       double step = spb->singleStep();
       double value = spb->value();
@@ -3097,32 +3112,38 @@ void DigiSettingsPanel::SyncSpinBox(RSpinBox *(&spb)[][MaxNumberOfChannel+1], in
   const int nCh = digiManager->GetNChannels(ID);
 
   if( ch == nCh ){ // set all channels to same value
-    const int value = spb[ID][nCh]->value();
-    if( spb[ID][nCh]->value() == -999 ) return;  
+    /// The placeholder, not a value. See the returnPressed guard in SetupSpinBox.
+    if( spb[ID][nCh]->property("mixed").toBool() ) return;
+    const double value = spb[ID][nCh]->value();
     enableSignalSlot = false;
     for( int i = 0; i < nCh; i++) spb[ID][i]->setValue(value);
     enableSignalSlot = true;
   }else{ 
     if( ch == -1 ) {
-      //check is all ComboBox has same index;
+      //check whether all channels hold the same value
       int count = 1;
-      const int value = spb[ID][0]->value();
+      /// double, not int: FineGain is a 3-decimal box (setDecimals(3), step 0.001) and an int
+      /// comparison truncates 1.234 and 1.235 to the same number, so a family whose channels
+      /// DIFFER would read as agreeing and the placeholder would never be shown at all.
+      /// master:d1236b7.
+      const double value = spb[ID][0]->value();
       for( int i = 1; i < nCh; i ++){
         if( spb[ID][i]->value() == value ) count++;
       }
 
-      //printf("%d =? %d \n", count, nCh);
+      /// Channels that differ: show -1 (SetupSpinBox forces the master box's minimum to
+      /// qMin(-1, paramMin) so this always lands, whatever the parameter's own minimum is) and mark
+      /// the box "mixed" so pressing Enter on it cannot write the placeholder.
       enableSignalSlot = false;
-      if( count != nCh ){
-        spb[ID][nCh]->setValue(-1);
-      }else{
-        spb[ID][nCh]->setValue(value);
-      }
+      const bool mixed = ( count != nCh );
+      spb[ID][nCh]->setValue( mixed ? -1 : value );
+      spb[ID][nCh]->setProperty("mixed", mixed);
       enableSignalSlot = true;
 
     }else{
       enableSignalSlot = false;
       spb[ID][nCh]->setValue(spb[ID][ch]->value());
+      spb[ID][nCh]->setProperty("mixed", false);
       enableSignalSlot = true;
     }
 
