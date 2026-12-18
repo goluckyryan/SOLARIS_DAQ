@@ -762,8 +762,40 @@ void Scope::UpdateScope(){
 
   if( digiManager ){
 
-    std::string haha = digiManager->ReadValue(iDigi, PHA::CH::SelfTrgRate, ch);
-    leTriggerRate->setText(QString::fromStdString(haha));
+    /// The trigger rate is a BLOCKING read on the GUI thread and the value it reports is, by the
+    /// board's own definition, "triggers in the previous second" -- so it is refreshed once a second
+    /// instead of every 0.1 s tick. master:7225b42. A new board, a new channel or a new run restarts
+    /// the window and reads immediately, so the field never goes stale on a channel change.
+    ///
+    /// NOT ported from the same commit, deliberately:
+    ///  * the "Accepted Rate" label. master reads digi->GetAcceptedCount(), which on THIS branch in
+    ///    BROKER mode is the CLIENT ring -- capped at 1000 hits/channel per publish (HIT-CAP,
+    ///    update_from_master.md 0b), so it would read a flat 10 kHz instead of the truth. And
+    ///    DigiManager::GetScalarSnapshot() fills snap.acceptRate ONLY on the broker path, so sourcing
+    ///    it from the snapshot would read 0.0 in standalone. The correct source differs per mode;
+    ///    that is a feature, not a port. See update_from_master.md 7g.
+    ///  * master's `scopeTs` member, which moves a 94.9 KB TraceSnapshot off the stack. Measured:
+    ///    the full copy costs 0.0013 ms, so at a 0.1 s tick it is 0.001 % of the thread. Declined
+    ///    as noise; the local copy also keeps the lap-check readable, which the member version
+    ///    obscures.
+    bool readTrig = false;
+    if( iDigi != trigDigi || ch != trigCh || !trigTimer.isValid() ){
+      trigDigi = iDigi; trigCh = ch;
+      trigTimer.start();
+      readTrig = true;
+    }else if( trigTimer.elapsed() >= 1000 ){
+      trigTimer.restart();
+      readTrig = true;
+    }
+    std::string haha;
+    if( readTrig ){
+      haha = digiManager->ReadValue(iDigi, PHA::CH::SelfTrgRate, ch);
+      leTriggerRate->setText(QString::fromStdString(haha));
+      lastTrigRate = atoi(haha.c_str());
+    }else{
+      /// the last value read is still the current one -- the board cannot have changed it yet
+      haha = QString::number(lastTrigRate).toStdString();
+    }
 
     /// Take a private copy of the newest completed snapshot, slot (traceIdx - 1). The producer can
     /// lap us mid-copy, so re-read the write cursor afterwards and drop the frame if it reached our

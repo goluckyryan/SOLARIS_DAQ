@@ -11,6 +11,7 @@
 #include <QGroupBox>
 #include <QCheckBox>
 #include <QLineEdit>
+#include <QElapsedTimer>
 #include <QComboBox>
 #include <QGridLayout>
 #include <QLineSeries>
@@ -249,6 +250,17 @@ private:
   void ChangeDigitizer();
 
   void PlotSnapshot(const TraceSnapshot & ts, unsigned int traceLength, int sample2ns);
+
+  /// The board's SelfTrgRate, read about once a second (see UpdateScope) rather than every 0.1 s
+  /// tick. master:7225b42. Each read is a blocking round trip on the GUI THREAD -- 0.306 ms against
+  /// the board standalone, 0.438 ms through the broker -- so at 10 ticks/s it is ~0.3-0.4 % of the
+  /// UI thread. That is small, but the value cannot change faster than once a second ANYWAY:
+  /// `selftrgrate` is defined by the board as "triggers in the previous second", so nine of those
+  /// ten reads cannot possibly return anything new. Kept in sync with the accepted-rate window
+  /// below so the two numbers on screen always describe the same interval.
+  int           lastTrigRate = 0;
+  int           trigDigi = -1, trigCh = -1;
+  QElapsedTimer trigTimer;
   void RefreshTraceBrowser(); // re-range sbTraceIdx from the ring and redraw the latest
 
   void CleanUpSettingsGroupBox();
