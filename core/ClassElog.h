@@ -34,6 +34,13 @@ public:
   /// append to the entry made by the last Write(). attachmentPath can be empty.
   bool Append(QString appendHtmlText, QString attachmentPath = "");
 
+  /// The elogd version, from the "Server: ELOG HTTP 3.1.5" header of its front page (no login).
+  /// Empty when there is no answer or no such header; httpCode gets the HTTP status (0 = no answer).
+  QString ServerVersion(long * httpCode = nullptr) const;
+  /// The version of the local "elog" client, from the first line of its usage text. Empty if it
+  /// cannot be run.
+  static QString ClientVersion();
+
   /// 0 = ready, -1 = disabled or failed, >0 = ID of the current entry
   int  GetID() const {return elogID;}
   void SetID(int id) {elogID = id;}

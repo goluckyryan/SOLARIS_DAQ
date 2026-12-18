@@ -30,6 +30,24 @@
 #include <unistd.h>
 #include <algorithm>
 
+/// The experiment name is used as a git branch, a folder name under masterExpDataPath, a value in
+/// expName.sh (which analysis scripts `source`), part of every raw file name, and a quoted
+/// InfluxDB field. Letters, digits, '.', '_' and '-' are safe in all of them. On top of that, git
+/// refuses a name ending in '.' or ".lock" or holding "..", and a leading '-' would read as an
+/// option to git and the shell. Returns false with the reason in `why`.
+static bool CheckExpName(const QString & name, QString & why){
+  static const QRegularExpression allowed("^[A-Za-z0-9._-]+$");
+  if( name.isEmpty() )                          { why = "it is empty."; return false; }
+  if( name.size() > 64 )                        { why = "it is longer than 64 characters."; return false; }
+  if( !allowed.match(name).hasMatch() )         { why = "use only letters, digits, '.', '_' and '-'."; return false; }
+  if( !name[0].isLetterOrNumber() )             { why = "it must start with a letter or a digit."; return false; }
+  if( name.endsWith('.') || name.endsWith(".lock") || name.contains("..") ){
+    why = "git does not accept a name ending in '.' or '.lock', or containing '..'."; return false;
+  }
+  if( name.compare("HEAD", Qt::CaseInsensitive) == 0 ){ why = "HEAD is reserved by git."; return false; }
+  return true;
+}
+
 /// The InfluxDB line for a run start/stop or experiment change:
 ///   RunID,start=<0|1> value=<runID>,expName="<expName>",comment="<comment>"
 ///
@@ -375,7 +393,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent){
     LoadExpNameSh();
     // In broker mode, auto-connect if broker is available
     if( useBrokerMode ){
+      /// see the guard in OpenDigitizers(): the version probes are for the button, not for startup
+      autoOpenFromCtor = true;
       OpenDigitizers();
+      autoOpenFromCtor = false;
     }
   }
 
@@ -857,6 +878,19 @@ void MainWindow::AutoRun(){
 //*###################################################################### 
 //*###################################################################### open and close digitizer
 void MainWindow::OpenDigitizers(){
+
+  /// master logs these two here, and for the button that is exactly right. On THIS branch the
+  /// constructor ALSO calls OpenDigitizers() directly when a broker is detected
+  /// (`mainwindow.cpp:378`), and by then LoadProgramSettings() has already run SetupInflux() and
+  /// SetupElog() (`:2182-2183`, `:2187-2188`) -- so on the auto-startup path LogInfluxVersion() is
+  /// a pure DUPLICATE (SetupInflux already logged the identical InfluxVersionText string) and
+  /// LogElogVersion() would add up to ~5 s of blocking before the window is ever shown.
+  /// So: master's behaviour for the button, suppressed for the ctor. Deviation recorded in
+  /// update_from_master.md 2ac.
+  if( !autoOpenFromCtor ){
+    LogInfluxVersion();
+    LogElogVersion();
+  }
 
   DigiManager::Mode mode = useBrokerMode ? DigiManager::Mode::Broker : DigiManager::Mode::Standalone;
   digiManager = new DigiManager(mode);
@@ -1919,7 +1953,15 @@ Leave <b>same as Exp Name</b> ticked unless the logbook is named differently fro
     DatabaseToken = lDatbaseToken->text();
     analysisPath = lAnalysisPath->text();
     masterExpDataPath = lExpDataPath->text();
-    expName = lExpName->text();
+    {
+      QString why;
+      if( CheckExpName(lExpName->text(), why) ){
+        expName = lExpName->text();
+      }else{
+        LogMsg("<font style=\"color : red;\">Exp Name <b>" + lExpName->text().toHtmlEscaped() + "</b> not accepted: " + why
+               + " Kept <b>" + expName.toHtmlEscaped() + "</b>.</font>");
+      }
+    }
     ElogIP = lElogIP->text();
     ElogPort = lElogPort->text().isEmpty() ? defaultElogPort : lElogPort->text();
     ElogUseSSL = chkElogSSL->isChecked();
@@ -2620,9 +2662,10 @@ void MainWindow::WriteExpNameSh(){
 
 void MainWindow::CreateNewExperiment(const QString newExpName){
   
-  if( newExpName == "HEAD" || newExpName == "head") {
-    LogMsg("Cannot name new exp as HEAD or head");
-    return; 
+  QString why;
+  if( !CheckExpName(newExpName, why) ){
+    LogMsg("<font style=\"color : red;\">Experiment name <b>" + newExpName.toHtmlEscaped() + "</b> not accepted: " + why + "</font>");
+    return;
   }
 
   if( newExpName == expName ){
@@ -2996,6 +3039,39 @@ void MainWindow::LogSettingChanges(unsigned int serialNumber, const QString & ti
   }
 }
 
+/// LogMsg, painted at once. For a message followed by blocking work on the GUI thread (opening
+/// boards, loading settings, the stop drain), which would otherwise appear only after that work.
+void MainWindow::LogMsgNow(QString msg){
+  LogMsg(msg);
+  logInfo->repaint();
+}
+
+/// The version from the last CheckInfluxVersion() as text, or why there is none.
+QString MainWindow::InfluxVersionText(const InfluxDB * db) const{
+  if( db->GetVersionNo() > 0 ) return QString::fromStdString(db->GetVersionString());
+  if( db->GetRespondCode() == 401 ) return DatabaseToken.isEmpty() ? "unknown (needs a token)"
+                                                                   : "unknown (token refused)";
+  return "unknown (HTTP " + QString::number(db->GetRespondCode()) + ", no version given)";
+}
+
+/// Asks the database server for its version and logs it. Its own short-lived connection, so the
+/// one the DAQ writes with (influx) is not touched. Blocks for at most the curl timeout (3 s).
+void MainWindow::LogInfluxVersion(){
+  if( DatabaseIP.isEmpty() ) return;
+
+  InfluxDB probe(DatabaseIP.toStdString(), false);
+  probe.SetToken(DatabaseToken.toStdString());
+
+  if( !probe.TestingConnection() ){
+    LogMsgNow("<font style=\"color : red;\">InfluxDB <b>" + DatabaseIP + "</b> is not reachable.</font>");
+    return;
+  }
+
+  QString msg = "InfluxDB <b>" + DatabaseIP + "</b> : version " + InfluxVersionText(&probe);
+  if( !influx ) msg += " <font style=\"color : red;\">(not in use, see the database setup messages)</font>";
+  LogMsgNow(msg);
+}
+
 void MainWindow::SetupInflux(){
   if( influx ) {
     delete influx;
@@ -3024,12 +3100,15 @@ void MainWindow::SetupInflux(){
 
   if( DatabaseIP != ""){
     influx = new InfluxDB(DatabaseIP.toStdString(), false);
+    /// before the version check: InfluxDB 3 does not tell its version without the token
+    influx->SetToken(DatabaseToken.toStdString());
 
     if( influx->TestingConnection() ){
 
-      LogMsg("<font style=\"color : green;\"> InfluxDB URL (<b>"+ DatabaseIP + "</b>) is Valid. Version : " + QString::fromStdString(influx->GetVersionString())+ " </font>");
+      LogMsg("<font style=\"color : green;\"> InfluxDB URL (<b>"+ DatabaseIP + "</b>) is Valid. Version : " + InfluxVersionText(influx) + " </font>");
 
-      if( influx->GetVersionNo() > 1 && DatabaseToken.isEmpty() ) {
+      /// 401 with no token is InfluxDB 3 (it refuses /ping without one)
+      if( DatabaseToken.isEmpty() && (influx->GetVersionNo() > 1 || influx->GetRespondCode() == 401) ) {
         LogMsg("<font style=\"color : red;\">A Token is required for accessing the database.</font>");
         delete influx;
         influx = nullptr;
@@ -3037,16 +3116,41 @@ void MainWindow::SetupInflux(){
         return;
       }
       
-      influx->SetToken(DatabaseToken.toStdString());
-
       //==== chck database exist
       LogMsg("List of database:");
-      influx->CheckDatabases();
-      std::vector<std::string> databaseList = influx->GetDatabaseList();
-      bool foundDatabase = false;
-      for( int i = 0; i < (int) databaseList.size(); i++){
-        if( databaseList[i] == DatabaseName.toStdString() ) foundDatabase = true;
-        LogMsg(QString::number(i) + "|" + QString::fromStdString(databaseList[i]));
+      auto ReadDatabaseList = [&]() -> bool {   // true = the database is in the list
+        influx->CheckDatabases();
+        std::vector<std::string> databaseList = influx->GetDatabaseList();
+        bool found = false;
+        for( int i = 0; i < (int) databaseList.size(); i++){
+          if( databaseList[i] == DatabaseName.toStdString() ) found = true;
+          LogMsg(QString::number(i) + "|" + QString::fromStdString(databaseList[i]));
+        }
+        return found;
+      };
+      bool foundDatabase = ReadDatabaseList();
+      /// only a list the server really gave counts as "not there": an empty list from a refused
+      /// request (wrong token, ...) says nothing about whether the database exists
+      const bool listRead = influx->GetRespondCode() >= 200 && influx->GetRespondCode() < 300;
+
+      if( !foundDatabase && !listRead ){
+        LogMsg("<font style=\"color : red;\">Cannot read the database list (HTTP " + QString::number(influx->GetRespondCode()) + ").</font>");
+      }else if( !foundDatabase ){
+        /// SetupInflux runs at startup and after Program Settings OK, never during a run
+        const QString question = "Database \"" + DatabaseName + "\" does not exist on InfluxDB "
+                               + QString::fromStdString(influx->GetVersionString()) + " at " + DatabaseIP + ".\n\nCreate it?";
+        if( QMessageBox::question(this, "InfluxDB database not found", question,
+                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) == QMessageBox::Yes ){
+          std::string error;
+          if( influx->CreateDatabase(DatabaseName.toStdString(), error) ){
+            LogMsg("Created database <b>" + DatabaseName.toHtmlEscaped() + "</b>.");
+            LogMsg("List of database:");
+            foundDatabase = ReadDatabaseList();
+          }else{
+            LogMsg("<font style=\"color : red;\">Cannot create database <b>" + DatabaseName.toHtmlEscaped() + "</b>: "
+                   + QString::fromStdString(error).toHtmlEscaped() + "</font>");
+          }
+        }
       }
 
       if( foundDatabase ){
@@ -3058,7 +3162,7 @@ void MainWindow::SetupInflux(){
         if( influx->IsWriteOK() ){
           LogMsg("<font style=\"color : green;\">test write database OK.</font>");
         }else{
-          LogMsg("<font style=\"color : red;\">test write database FAIL.</font>");
+          LogMsg("<font style=\"color : red;\">test write database FAIL (HTTP " + QString::number(influx->GetRespondCode()) + ").</font>");
         }
 
       }else{
@@ -3080,6 +3184,28 @@ void MainWindow::SetupInflux(){
   /// and "no database provided". Notifying once at the end covers all four, and `influx` is
   /// already correct (nullified by each failure branch above) by the time control reaches here.
   NotifyWindows();
+}
+
+/// Logs the elog server's and the local elog client's versions. At most ~3 s for the server
+/// (curl timeout) and 2 s for the client.
+void MainWindow::LogElogVersion(){
+  if( ElogIP.isEmpty() ) return;
+
+  elog->SetServer(ElogIP, ElogPort, ElogUseSSL);   // the settings may have changed since SetupElog()
+  const QString where  = ElogIP + ":" + (ElogPort.isEmpty() ? defaultElogPort : ElogPort) + (ElogUseSSL ? " (SSL)" : " (no SSL)");
+  const QString client = Elog::ClientVersion();
+  const QString clientText = client.isEmpty() ? "<font style=\"color : red;\">elog client not found</font>"
+                                              : "client " + client;
+
+  long code = 0;
+  const QString server = elog->ServerVersion(&code);
+  if( !server.isEmpty() ){
+    LogMsgNow("Elog <b>" + where + "</b> : server " + server + ", " + clientText);
+  }else if( code == 0 ){
+    LogMsgNow("<font style=\"color : red;\">Elog <b>" + where + "</b> is not reachable</font> (check the port and the SSL setting), " + clientText);
+  }else{
+    LogMsgNow("Elog <b>" + where + "</b> answered (HTTP " + QString::number(code) + ") but gave no version, " + clientText);
+  }
 }
 
 void MainWindow::SetupElog(){

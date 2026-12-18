@@ -75,6 +75,16 @@ private slots:
   void DecodeIPList();
   void SetupInflux();
   void SetupElog();
+
+  /// LogMsg, painted at once. master:P39d -- for a message followed by blocking work on the GUI
+  /// thread, which would otherwise appear only after that work.
+  void LogMsgNow(QString msg);
+  /// The version from the last CheckInfluxVersion() as text, or why there is none.
+  QString InfluxVersionText(const InfluxDB * db) const;
+  /// Ask the database server its version and log it, on its own short-lived connection.
+  void LogInfluxVersion();
+  /// Log the elog server's version and the local elog client's.
+  void LogElogVersion();
   /// the elog logbook name. Derived, never cached: expName changes in LoadExpNameSh(),
   /// CreateNewExperiment() and ChangeExperiment() without passing by the Program Settings.
   QString GetElogName() const { return (ElogNameSameAsExp || ElogName.isEmpty()) ? expName : ElogName; }
@@ -245,6 +255,13 @@ private:
   QString DatabaseIP;
   QString DatabaseName;
   QString DatabaseToken;
+  /// true ONLY while the constructor's broker auto-connect is running OpenDigitizers(). master has
+  /// no such path: there OpenDigitizers is only ever the button's slot, so logging the two server
+  /// versions there is free. Here it would be a DUPLICATE (LoadProgramSettings has already run
+  /// SetupInflux, which logs the same string) plus up to ~5 s of blocking curl before the window is
+  /// shown. See the guard in MainWindow::OpenDigitizers().
+  bool autoOpenFromCtor = false;
+
   QString ElogIP;
   QString ElogPort;
   bool ElogUseSSL;
