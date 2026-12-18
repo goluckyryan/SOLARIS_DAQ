@@ -235,17 +235,27 @@ void BuildWorker::Init(){
 void BuildWorker::Start(int periodMs){
   eb->ResetStat();
   eb->Reset();
+  running = true;
   timer->start(periodMs);
 }
 
 void BuildWorker::Stop(){
+  running = false;
   timer->stop();
   eb->BuildEvents(true);             // flush the tail into the ring before the analysis drains
 }
 
+/// One bounded batch per call, so a GUI thread blocking on one of our slots waits at most one
+/// batch. A FULL batch means more is waiting: queue the next batch at once instead of waiting for
+/// the 20 ms tick, which capped the builder at 20000 events / 20 ms = 1 M events/s. QUEUED, not a
+/// loop -- a loop would starve every other slot on this thread, including the parameter fence the
+/// GUI blocks on. Queued, those slots still run between batches.
 void BuildWorker::Tick(){
-  /// Bounded, so a GUI thread blocking on one of our slots never waits long.
-  eb->BuildEvents(false, AnalyzerBatch);
+  if( !running ) return;
+  if( eb->BuildEvents(false, AnalyzerBatch) >= AnalyzerBatch && !rerunQueued ){
+    rerunQueued = true;
+    QTimer::singleShot(0, this, [this](){ rerunQueued = false; Tick(); });
+  }
 }
 
 //^============================================================ AnaWorker
@@ -263,10 +273,12 @@ void AnaWorker::SetAnalysis(Analysis * a, QtHistRegistry * r){
 void AnaWorker::Start(int periodMs){
   reader.Rewind(*ring);
   if( ana ) ana->OnRunStart();
+  running = true;
   timer->start(periodMs);
 }
 
 void AnaWorker::Stop(){
+  running = false;
   timer->stop();
   /// The builder already flushed (Analyzer.cpp:696 stops it on a BlockingQueuedConnection FIRST, so
   /// the ring is final by the time we get here). Take ALL it left, not one batch: a single Drain()
@@ -279,7 +291,15 @@ void AnaWorker::Stop(){
   if( ana ) ana->OnRunStop();
 }
 
-void AnaWorker::Tick(){ Drain(); }
+/// Same batching as BuildWorker::Tick: a full batch queues the next one at once rather than
+/// waiting for the 20 ms tick, lifting the same 1 M events/s ceiling on the analysis side.
+void AnaWorker::Tick(){
+  if( !running ) return;
+  if( Drain() >= AnalyzerBatch && !rerunQueued ){
+    rerunQueued = true;
+    QTimer::singleShot(0, this, [this](){ rerunQueued = false; Tick(); });
+  }
+}
 
 long AnaWorker::Drain(){
   if( ana == nullptr || reg == nullptr ) return 0;

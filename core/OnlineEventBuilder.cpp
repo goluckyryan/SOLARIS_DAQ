@@ -229,6 +229,21 @@ long OnlineEventBuilder::BuildEvents(bool isFinal, long maxEvents){
   }
 
   const uint64_t guard = GetGuardTime();
+  /// P39b (master:1b51061): compute the horizon ONCE per pass, not once per event. It depends only
+  /// on the index snapshot and the liveness taken above, and the loop below can run maxEvents times
+  /// -- each call walks every board and does a random-access read into each ring. Master's commit
+  /// lifts the 1 M events/s cap by re-arming the worker without waiting for the 20 ms tick, which
+  /// makes this loop run far more often, so the per-event cost stops being negligible.
+  ///
+  /// WHY HOISTING IS SAFE HERE, which is not just master's claim ("depends only on the snapshot").
+  /// GetBuildHorizon() is NOT purely snapshot-derived: its torn-ring test reads a FRESH r->index(),
+  /// and r->at(w - 1) can be overwritten by producer wrap part-way through a pass. Both of those
+  /// can only make a RECOMPUTED horizon LATER (a board judged torn is `continue`d, so it stops
+  /// lowering the limit; a wrapped slot holds a NEWER hit). Nothing in the loop can make it EARLIER:
+  /// snapIndex is fixed by SnapshotIndices(), `active` is fixed by UpdateLiveness(), both before the
+  /// loop. So the hoisted value is the most conservative one the pass could have used -- events
+  /// close no earlier than before, and late hits cannot be newly outrun.
+  const uint64_t horizon = isFinal ? UINT64_MAX : GetBuildHorizon();
   long built = 0;
 
   while( maxEvents < 0 || built < maxEvents ){
@@ -249,7 +264,6 @@ long OnlineEventBuilder::BuildEvents(bool isFinal, long maxEvents){
     const uint64_t eventStart = board[b].front.timestamp;
 
     if( !isFinal ){
-      const uint64_t horizon = GetBuildHorizon();
       /// UINT64_MAX means no live board constrains us — every board has been quiet longer than the
       /// stall timeout — so whatever is still buffered can be flushed now rather than waiting for
       /// end of run. That is what makes the builder drain itself when the beam goes off.

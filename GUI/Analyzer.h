@@ -176,6 +176,11 @@ public slots:
 private:
   OnlineEventBuilder * eb;
   QTimer * timer = nullptr;
+  /// P39b: between Start and Stop. A re-run queued by Tick() and delivered after Stop() must do
+  /// nothing -- Stop() has already flushed the tail, and building again after that is not merely
+  /// wasted work, it runs against a builder the analysis side has started to drain.
+  bool running = false;
+  bool rerunQueued = false;    ///< at most one immediate re-run in flight
 };
 
 /// Drains the event ring through the selected analysis.
@@ -195,6 +200,9 @@ public slots:
   void ApplyFlag(bool * value, bool v);
 private:
   long Drain();                  ///< one batch; returns the events processed
+  /// P39b: same pair as BuildWorker, same reason.
+  bool running = false;
+  bool rerunQueued = false;
   EventRing      * ring;
   Analysis       * ana = nullptr;
   QtHistRegistry * reg = nullptr;
