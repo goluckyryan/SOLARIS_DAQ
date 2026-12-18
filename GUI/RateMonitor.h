@@ -80,8 +80,8 @@ public:
 
   /// MainWindow's InfluxDB singleton (may be null) + database + the output preference. The
   /// checkbox self-disables (with an explanatory tooltip) without a healthy connection; the
-  /// preference itself is SingleHistograms's to OWN (so it survives closing this window). It is
-  /// not yet PERSISTED on this branch -- see the PORT NOTE in RateMonitor.cpp at chkInflux.
+  /// preference itself is SingleHistograms's to OWN (so it survives closing this window). It IS
+  /// persisted, as the json key "influxOut" (P21, 4b3bd7e); see the PORT NOTE in RateMonitor.cpp.
   void SetInflux(InfluxDB * db, const QString & database, bool out);
 
   //^---- the acquisition gate. The monitor only samples while DAQ runs: DAQStopped freezes the

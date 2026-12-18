@@ -277,8 +277,8 @@ private:
   InfluxDB * influx = nullptr;        ///< NOT owned (MainWindow's singleton; may be null)
   QString influxDatabase;
   /// The monitor's "Influx out" preference, kept HERE rather than in the window: the window is
-  /// created lazily and can be closed and reopened, and the setting must outlive it. (Persisting it
-  /// is the json tranche's job -- see 2w "Deliberate omissions"; today it is session-only.)
+  /// created lazily and can be closed and reopened, and the setting must outlive it. Persisted as
+  /// the json key "influxOut" (P21, 4b3bd7e) -- it was session-only until the json tranche landed.
   bool influxOut = false;
   /// mirrors startTimer/stopTimer so a monitor created MID-RUN knows to join the clock. GUI thread.
   bool acqRunning = false;

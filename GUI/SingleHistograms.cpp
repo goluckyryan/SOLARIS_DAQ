@@ -1176,7 +1176,7 @@ void SingleHistograms::SetInfluxOut(bool on){
   if( influxOut == on ) return;
   influxOut = on;
   if( rateMonitor ) rateMonitor->SetInflux( influx, influxDatabase, influxOut );
-  markSettingsDirty();   /// P21: influxOut is now a persisted key, not session-only (§2w debt)
+  markSettingsDirty();   /// P21: influxOut is now a persisted key, not session-only (the §2x debt)
 }
 
 QString SingleHistograms::TotalRateKey(int d, int ch) const{

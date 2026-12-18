@@ -161,15 +161,14 @@ void RateMonitor::BuildUI(){
   //---- InfluxDB output: exactly what the plot computes, batched into ONE write per tick.
   //     Enabled only with a healthy singleton connection.
   //
-  //     PORT NOTE (P22): master's comment here says the preference "persists through
-  //     SingleHistograms (json influxOut + auto save)". ON THIS BRANCH IT DOES NOT, and cannot
-  //     yet: this tree still saves HistogramSettings.txt in the positional pre-json format, and
-  //     the json save/load + legacy-txt migration is the part of P21 that step 17 DEFERRED
-  //     (update_from_master.md 2w, "Deliberate omissions"). The preference is stored in
-  //     SingleHistograms::influxOut, which is the right OWNER -- it outlives this window, which
-  //     is created lazily and can be closed and reopened -- but it is SESSION-ONLY until the json
-  //     tranche lands. Copying master's sentence unchanged would have advertised a behaviour a
-  //     user could test and find missing.
+  //     PORT NOTE (P22, superseded by P21's json tranche in 4b3bd7e): this preference is stored
+  //     in SingleHistograms::influxOut, NOT here, because that is the right OWNER -- this window is
+  //     created lazily and can be closed and reopened, and the setting must outlive it. It is now
+  //     also PERSISTED, as the json key "influxOut", so master's sentence ("persists through
+  //     SingleHistograms (json influxOut + auto save)") is true on this branch too. When P22
+  //     landed it was not: this tree still saved the positional pre-json .txt and the json layer
+  //     was the deferred half of P21, which is why this note said so at the time instead of
+  //     copying master's claim. tests/check_hist_json.cpp proves the reload through SetInflux itself.
   chkInflux = new QCheckBox("Influx out", this);
   chkInflux->setObjectName("chkInflux");
   chkInflux->setToolTip("Push every traced rate to InfluxDB once per time-average tick"
@@ -178,7 +177,7 @@ void RateMonitor::BuildUI(){
   connect(chkInflux, &QCheckBox::toggled, this, [this](bool on){
     if( influxOut == on ) return;
     influxOut = on;
-    if( ss ) ss->SetInfluxOut( on );        // hand it to the owner (session-only for now, above)
+    if( ss ) ss->SetInfluxOut( on );        // hand it to the owner, which persists it (see above)
   });
 
   lbInfluxSchema = new QLabel("MonitorRate,Bd=<serial>,Ch=<NN>,Src=<total|gN> value=<Hz>", this);
