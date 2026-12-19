@@ -326,7 +326,16 @@ class Digitizer2Gen {
     int  ReadData();
     int  ReadStat(); // digitizer update it every 500 msec
     void PrintStat();
-    uint32_t GetTriggerCount(int ch) const {return triggerCount[ch];}
+    /// Bounded: the caller's channel count comes from the board (GetNChannels), which is
+    /// not guaranteed to agree with MaxNumberOfChannel. master:a744906 bounded these three
+    /// and ADDED GetSavedEventCount; P41 took only that commit's digiSettingsPanel.cpp
+    /// half, so this file stayed at the merge-base (659de59) unbounded form until now.
+    /// master's comment says "read from the GUI timer" -- true on master, where ReadStat
+    /// feeds the Inquiry tab. Here ReadStat has no GUI caller: these three are reached only
+    /// from Aux/test.cpp, tests/probeStat.cpp and tests/probe_stat_endpoint.cpp. So the
+    /// bound is defensive parity with master, not a live overflow on this branch -- every
+    /// current caller loops ch < GetNChannels(), and no VX2745 reports more than 64.
+    uint32_t GetTriggerCount(int ch) const {return (ch >= 0 && ch < MaxNumberOfChannel) ? triggerCount[ch] : 0;}
     /// Running total of hits ReadData() delivered on this channel, i.e. AFTER any hardware
     /// coincidence/veto -- the board's savedEventCount counts BEFORE it (AGENT.md §28b: a TRGIN-gated
     /// channel read 15 Hz saved for 5 Hz of data). ringBuffer[ch] is pushed once per delivered hit,
@@ -335,7 +344,11 @@ class Digitizer2Gen {
     uint64_t GetAcceptedCount(int ch) const {
       return (ch >= 0 && ch < MaxNumberOfChannel) ? ringBuffer[ch].index() : 0;
     }
-    uint64_t GetRealTime(int ch) const {return realTime[ch];}
+    uint64_t GetRealTime(int ch) const {return (ch >= 0 && ch < MaxNumberOfChannel) ? realTime[ch] : 0;}
+    /// Board-side saved-event count, read from the statistics endpoint. Counts BEFORE any
+    /// hardware coincidence/veto -- see GetAcceptedCount above. master:a744906; needed by
+    /// tests/probeStat.cpp, which is the only consumer of ReadStat() on this branch.
+    uint32_t GetSavedEventCount(int ch) const {return (ch >= 0 && ch < MaxNumberOfChannel) ? savedEventCount[ch] : 0;}
 
     void Reset();
     void ProgramBoard();
