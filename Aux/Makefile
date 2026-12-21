@@ -10,9 +10,9 @@ all: EventBuilder EventBuilderRaw
 # Tools that need neither ROOT nor CAEN. Kept out of "all" so they build on any machine.
 tools: testOnlineBuilder
 
-testOnlineBuilder: testOnlineBuilder.cpp SolReader.h ../core/OnlineEventBuilder.cpp ../core/EventRing.h ../core/Analysis.h ../analyzers/Coincidence.cpp \
-                   ../core/OnlineEventBuilder.h ../core/LeanHit.h ../core/BuiltHit.h ../core/RingBuffer.h ../core/Hit.h
-	$(CC) $(CFLAG) -pthread -I../core testOnlineBuilder.cpp ../core/OnlineEventBuilder.cpp ../analyzers/*.cpp -o testOnlineBuilder
+testOnlineBuilder: testOnlineBuilder.cpp SolReader.h ../core/OnlineEventBuilder.cpp ../core/EventRing.h ../core/Analysis.h $(wildcard ../analyzers/*.cpp) ../analyzers/RateScatter.h \
+                   ../core/OnlineEventBuilder.h ../core/LeanHit.h ../core/BuiltHit.h ../core/RingBuffer.h ../core/Hit.h ../core/ClassInfluxDB.h ../core/ClassInfluxDB.cpp
+	$(CC) $(CFLAG) -fPIC $(shell pkg-config --cflags Qt6Widgets) -pthread -I../core testOnlineBuilder.cpp ../core/OnlineEventBuilder.cpp ../analyzers/*.cpp ../core/ClassInfluxDB.cpp -o testOnlineBuilder $(shell pkg-config --libs Qt6Widgets) -lcurl
 
 EventBuilder: EventBuilder.cpp SolReader.h ../core/Hit.h
 	$(CC) $(CFLAG) EventBuilder.cpp -o EventBuilder ${ROOTFLAG}

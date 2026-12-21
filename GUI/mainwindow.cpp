@@ -1074,6 +1074,9 @@ void MainWindow::OpenDigitizers(){
       LogMsg("Analyzer disabled: no hit data in broker mode.");
     }else{
       analyzer = new Analyzer(digiManager, nDigi, this);
+      /// ABI v5: the analysis carries its own InfluxDB client, so what it needs is the
+      /// connection SETTINGS, not the host's handle. Null/empty = the checkbox self-disables.
+      if( influx ) analyzer->SetInflux(DatabaseIP, DatabaseToken, DatabaseName);
       bnAnalyzer->setEnabled(true);
     }
 
@@ -3096,6 +3099,10 @@ void MainWindow::SetupInflux(){
   /// startup, hence the null guard rather than an assumption.
   auto NotifyWindows = [this](){
     if( singleHistograms ) singleHistograms->SetInflux(influx, DatabaseName);
+    if( analyzer ){
+      if( influx ) analyzer->SetInflux(DatabaseIP, DatabaseToken, DatabaseName);
+      else         analyzer->SetInflux(QString(), QString(), QString());   // unhealthy: the checkbox self-disables
+    }
   };
 
   if( DatabaseIP.isEmpty() || DatabaseName.isEmpty() ){

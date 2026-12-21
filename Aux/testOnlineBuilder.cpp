@@ -143,23 +143,11 @@ static bool SameEvents(std::vector<Event> a, std::vector<Event> b, const char * 
 
 //^===================================================================== streaming runs
 
-/// The builder is no longer copyable: its counters are std::atomic, which has no copy assignment.
-/// Only the counters were ever wanted from the copy this replaces, so move just those across.
-static void CopyStats(const OnlineEventBuilder & from, OnlineEventBuilder & to){
-  to.totalEventsBuilt      .store(from.totalEventsBuilt      .load());
-  to.totalHitsConsumed     .store(from.totalHitsConsumed     .load());
-  to.totalHitsDropped      .store(from.totalHitsDropped      .load());
-  to.totalHitsLate         .store(from.totalHitsLate         .load());
-  to.monotonicityViolations.store(from.monotonicityViolations.load());
-  to.timeJumpEvents        .store(from.timeJumpEvents        .load());
-  to.stallEvents           .store(from.stallEvents           .load());
-}
-
 /// Push `chunk` hits per board per round, draining between rounds, so the build horizon has to
 /// do the work. The stall timeout is pushed out of reach: these runs must not depend on
 /// wall-clock speed.
 static std::vector<Event> StreamBuild(std::vector<Board> & boards, uint64_t window, size_t chunk,
-                                      OnlineEventBuilder * statOut = nullptr){
+                                      bool printStat = false){
 
   RewindBoards(boards);
 
@@ -191,7 +179,7 @@ static std::vector<Event> StreamBuild(std::vector<Board> & boards, uint64_t wind
   }
   eb.BuildEvents(true);
 
-  if( statOut ) CopyStats(eb, *statOut);
+  if( printStat ) eb.PrintStat();
   return out;
 }
 
@@ -408,7 +396,7 @@ class TallyRegistry : public HistRegistry {
 public:
   struct Hist {
     std::string name;
-    int    nX, nY, row, col;
+    int    nX, nY;
     double xLo, xHi, yLo, yHi;
     long   fills, under, over;
     double xSum, ySum;
@@ -420,18 +408,46 @@ public:
   std::vector<Chan> chans;
   std::vector<Flag> flags;
 
+  void * WorkArea() override { return nullptr; }   // headless: no canvas, analyses must cope
+  void * View1(int) override { return nullptr; }
+  void * View2(int) override { return nullptr; }
+
+  // v3 plumbing: nothing to claim, no builder behind it -- the stub answers, the analysis copes.
+  void * StatusControl() override { return nullptr; }
+  uint64_t TimeWindow() override { return timeWindow; }
+  void SetTimeWindow(uint64_t ns) override { timeWindow = ns; }
+  double GuardFactor() override { return 5.0; }
+  void SetGuardFactor(double) override {}
+  void SetWindowTitle(const char *) override {}
+  void ResizeWindow(int, int) override {}
+  // v5 InfluxDB plumbing: off unless --influx points the driver at a database to write to.
+  bool influxOn = false;
+  std::string influxURL, influxDB;
+  bool InfluxOut() override { return influxOn; }
+  void InfluxConfig(std::string & u, std::string & t, std::string & d) override { u = influxURL; t.clear(); d = influxDB; }
+  // v6 stub: no publish clock headless -> default pace, no rate rows. --fake-rates (pair with
+  // --influx into a sink only) hands back made-up {tag,Hz} rows so the CoincidenceRate line
+  // formatting and tag sanitizing get exercised; off by default -- never push invented Hz to a
+  // real database.
+  bool fakeRates = false;
+  double GateRates(int, std::vector<std::pair<std::string,double>> & r) override {
+    if( fakeRates ) r = { {"all",42.5}, {"Cut 1",10.25}, {"we,ird=tag",1.0} };
+    return 2.0;
+  }
+  uint64_t timeWindow = 0;
+
   int Hist1D(const char * name, const char *, int nBin, double xMin, double xMax,
-             int row, int col) override {
-    Hist h{}; h.name = name; h.nX = nBin; h.xLo = xMin; h.xHi = xMax; h.row = row; h.col = col;
+             void *) override {
+    Hist h{}; h.name = name; h.nX = nBin; h.xLo = xMin; h.xHi = xMax;
     h1.push_back(h);
     return (int)h1.size() - 1;
   }
 
   int Hist2D(const char * name, const char *, const char *,
              int nX, double xMin, double xMax,
-             int nY, double yMin, double yMax, int row, int col) override {
+             int nY, double yMin, double yMax, void *) override {
     Hist h{}; h.name = name; h.nX = nX; h.xLo = xMin; h.xHi = xMax;
-    h.nY = nY; h.yLo = yMin; h.yHi = yMax; h.row = row; h.col = col;
+    h.nY = nY; h.yLo = yMin; h.yHi = yMax;
     h2.push_back(h);
     return (int)h2.size() - 1;
   }
@@ -451,11 +467,13 @@ public:
     h.fills++; h.xSum += x; h.ySum += y;
   }
 
-  void ChannelParam(const char * label, int * digi, int * channel) override {
+  void * ChannelParam(const char * label, int * digi, int * channel, void *) override {
     chans.push_back({std::string(label), digi, channel});
+    return nullptr;
   }
-  void BoolParam(const char * label, bool * value) override {
+  void * BoolParam(const char * label, bool * value, void *) override {
     flags.push_back({std::string(label), value});
+    return nullptr;
   }
 
   void Print() const {
@@ -473,6 +491,10 @@ public:
     }
   }
 };
+
+/// --influx URL DB: hand a real database to the analysis through TallyRegistry's v5 plumbing.
+static std::string g_influxURL, g_influxDB;
+static bool g_fakeRates = false;   ///< --fake-rates: see TallyRegistry::GateRates
 
 /// Drive a registered analysis over the boards, through the real builder and the real event ring.
 static bool RunAnalysis(std::vector<Board> & boards, uint64_t window, const std::string & name,
@@ -501,6 +523,12 @@ static bool RunAnalysis(std::vector<Board> & boards, uint64_t window, const std:
   ctx.timeWindow = window;
 
   TallyRegistry reg;
+  if( !g_influxURL.empty() ){
+    reg.influxOn   = true;
+    reg.influxURL  = g_influxURL;
+    reg.influxDB   = g_influxDB;
+    reg.fakeRates  = g_fakeRates;
+  }
   ana->Declare(reg, ctx);
 
   //---- apply the channel selection the way the GUI would
@@ -554,7 +582,7 @@ static bool RunAnalysis(std::vector<Board> & boards, uint64_t window, const std:
   ana->OnRunStop();
 
   printf("\n%ld events through the analysis (ring dropped %ld, torn %ld)\n",
-         nEvents, reader.eventsDropped, reader.eventsTorn);
+         nEvents, reader.eventsDropped.load(), reader.eventsTorn.load());
   reg.Print();
   eb.PrintStat();
 
@@ -625,7 +653,7 @@ static bool RingTest(){
 
   bool same = SameEvents(sent, got, "ring round trip");
   printf("  %zu events in, %zu out, dropped %ld, torn %ld : %s\n",
-         sent.size(), got.size(), reader.eventsDropped, reader.eventsTorn,
+         sent.size(), got.size(), reader.eventsDropped.load(), reader.eventsTorn.load(),
          (same && reader.eventsDropped == 0 && reader.eventsTorn == 0) ? "OK" : "FAILED");
   ok &= same && reader.eventsDropped == 0 && reader.eventsTorn == 0;
 
@@ -653,7 +681,7 @@ static bool RingTest(){
   const bool balances  = (accounted == nPublish);
   const bool lapped    = (r2.eventsDropped > 0);
   printf("  published %ld, read %ld, dropped %ld, torn %ld\n",
-         nPublish, drained, r2.eventsDropped, r2.eventsTorn);
+         nPublish, drained, r2.eventsDropped.load(), r2.eventsTorn.load());
   printf("  lap occurred %s, accounting %s\n",
          lapped ? "yes" : "NO (test did not exercise the path)",
          balances ? "OK" : "MISMATCH");
@@ -712,7 +740,7 @@ static bool SinkTest(uint64_t window){
   const bool same = SameEvents(viaCallback, viaRing, "sink vs callback");
   const bool ok   = same && reader.eventsDropped == 0 && reader.eventsTorn == 0;
   printf("  %zu via callback, %zu via ring, dropped %ld, torn %ld : %s\n",
-         viaCallback.size(), viaRing.size(), reader.eventsDropped, reader.eventsTorn,
+         viaCallback.size(), viaRing.size(), reader.eventsDropped.load(), reader.eventsTorn.load(),
          ok ? "OK" : "FAILED");
   return ok;
 }
@@ -887,13 +915,16 @@ int main(int argc, char ** argv){
     else if ( a == "--chunk"   && i+1 < argc ) chunk     = (size_t) strtoull(argv[++i], NULL, 10);
     else if ( a == "--seed"    && i+1 < argc ) seed      = (unsigned) strtoul(argv[++i], NULL, 10);
     else if ( a == "--analysis"&& i+1 < argc ) anaName   = argv[++i];
+    else if ( a == "--influx"  && i+2 < argc ){ g_influxURL = argv[++i]; g_influxDB = argv[++i]; }
+    else if ( a == "--fake-rates" ){ g_fakeRates = true; }
     else if ( a == "--chA"     && i+2 < argc ){ dA = atoi(argv[++i]); cA = atoi(argv[++i]); }
     else if ( a == "--chB"     && i+2 < argc ){ dB = atoi(argv[++i]); cB = atoi(argv[++i]); }
     else {
       printf("usage: %s [--selftest | --synth | --threaded | --replay f1.sol ...]\n"
              "          [--boards N] [--channels N] [--rate Hz] [--coinc Hz] [--seconds S]\n"
              "          [--window ns] [--chunk N] [--seed N] [--dump]\n"
-             "          [--analysis <name>] [--chA <digi> <ch>] [--chB <digi> <ch>]\n", argv[0]);
+             "          [--analysis <name>] [--chA <digi> <ch>] [--chB <digi> <ch>]\n"
+             "          [--influx <url> <database>] [--fake-rates]\n", argv[0]);
       return a == "--help" ? 0 : 1;
     }
   }
@@ -931,12 +962,9 @@ int main(int argc, char ** argv){
     return 0;
   }
 
-  OnlineEventBuilder stat((std::vector<DigiHitView>()));
-  std::vector<Event> evs = StreamBuild(boards, window, chunk, &stat);
-
   printf("\nstreaming:\n");
+  std::vector<Event> evs = StreamBuild(boards, window, chunk, true);   // prints the builder's statistics
   Summary(evs);
-  stat.PrintStat();
 
   std::vector<Event> ref = ReferenceBuild(boards, window);
   printf("\nreference:\n");
