@@ -748,6 +748,10 @@ void BrokerServer::ReadDataLoop(int digiIndex) {
     ~DoneGuard(){ f.store(true, std::memory_order_release); }
   } doneGuard{readThreadDone[digiIndex]};
 
+  /// Same as DigiManager's standalone reader: this daemon loop is the only thing standing between
+  /// the board's buffer and an overflow, on every client's run at once.
+  SetReadThreadPriority();
+
   printf("ReadDataLoop started for digi %d (SN=%d)\n",
          digiIndex, digi[digiIndex]->GetSerialNumber());
 

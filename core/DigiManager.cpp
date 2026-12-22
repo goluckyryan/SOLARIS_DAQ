@@ -668,6 +668,10 @@ void DigiManager::ReadDataLoop(int digiIndex) {
     ~DoneGuard(){ f.store(true, std::memory_order_release); }
   } doneGuard{readThreadDone[digiIndex]};
 
+  /// The reader is the thread that must not fall behind the board; see SetReadThreadPriority in
+  /// macro.h for why this is a std::thread doing by hand what master asks QThread for.
+  SetReadThreadPriority();
+
   if (!digi[digiIndex]) return;
 
   if (onLogMessage) {

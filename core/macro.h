@@ -44,6 +44,11 @@
 #include <atomic>
 #include <chrono>
 #include <thread>
+#if defined(__linux__)
+  #include <sys/resource.h>   // setpriority / PRIO_PROCESS  -> SetReadThreadPriority
+  #include <sys/syscall.h>    // SYS_gettid
+  #include <unistd.h>         // ::syscall
+#endif
 
 //^=================================
 /// QCheckBox::checkStateChanged(Qt::CheckState) only exists from Qt 6.7; before that the box
@@ -91,6 +96,31 @@ inline bool WaitForReadThreadDone(const std::atomic<bool> & done, int timeoutMs 
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   return true;
+}
+
+//^=================================
+/// Raise the CALLING thread's priority, for the two data-read loops.
+///
+/// master starts its readers with `readDataThread[i]->start(QThread::HighestPriority)`
+/// (mainwindow.cpp, scope.cpp). This branch never instantiates that QThread: its readers are
+/// `std::thread` members, one in DigiManager's standalone path and one per board in the broker
+/// daemon, and std::thread has no priority API at all. So the same thing is asked for here, from
+/// inside the loop rather than from the starter, which is where the thread's own id exists.
+///
+/// -10 is what Qt maps HighestPriority to under the default SCHED_OTHER scheduler, and on Linux
+/// setpriority(PRIO_PROCESS, tid, ...) is per-thread (the tid, not the pid — passing 0 or the pid
+/// would raise the whole process, GUI thread included).
+///
+/// Deliberately silent, and deliberately non-realtime: without CAP_SYS_NICE the kernel refuses a
+/// negative nice value, exactly as Qt's start(HighestPriority) fails to raise it and says nothing.
+/// SCHED_FIFO/RR would need a privilege the DAQ host is not expected to have, and a reader that
+/// cannot be preempted would take the machine down with it. A reader that stays at nice 0 because
+/// the OS said no is a slower-but-alive run; that is the right failure mode.
+inline void SetReadThreadPriority(){
+#if defined(__linux__)
+  const int tid = static_cast<int>(::syscall(SYS_gettid));
+  if( tid > 0 ) setpriority(PRIO_PROCESS, static_cast<id_t>(tid), -10);
+#endif
 }
 
 //^=================================
