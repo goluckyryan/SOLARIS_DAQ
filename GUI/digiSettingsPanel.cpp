@@ -3408,15 +3408,25 @@ bool DigiSettingsPanel::CopyChannelSettings(int digiFrom, int chFrom, int digiTo
   Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(digiTo),
       "Copy CH:" + std::to_string(chFrom) + " -> CH:" + std::to_string(chTo)
     + " from DIG:" + std::to_string(digiManager->GetSerialNumber(digiFrom)));
-  for( int k = 0; k < (int) PHA::CH::AllSettings.size(); k ++){
-    if( PHA::CH::AllSettings[k].ReadWrite() != RW::ReadWrite ) continue;
-    std::string haha = digiManager->ReadValue(digiFrom, PHA::CH::AllSettings[k], chFrom);
-    if( !digiManager->WriteValue(digiTo,  PHA::CH::AllSettings[k],  haha , chTo ) ){
-      return false;
-      break;
-    }
+  /// The TARGET board's own table, not the global PHA::CH::AllSettings: that list carries PHA-only
+  /// parameters, which on a PSD board are not in the target's table at all. master:3168f7c.
+  /// A failed parameter no longer aborts the copy -- it used to `return false` on the first one,
+  /// leaving the rest half-written while the caller still saw "failed". Now every parameter is
+  /// attempted, and the return says whether ALL of them went in. master:3168f7c.
+  Digitizer2Gen * to = digiManager->GetDigitizer(digiTo);   /// CheckDigitizersCanCopy() proved non-null
+  int nFail = 0;
+  for( const Reg & para : to->GetChSettingTable() ){
+    if( para.ReadWrite() != RW::ReadWrite ) continue;
+    std::string value = digiManager->ReadValue(digiFrom, para, chFrom);
+    if( !digiManager->WriteValue(digiTo, para, value, chTo) ) nFail++;
   }
-  return true;
+  /// Only on a failure. CopyWholeDigitizer calls this once PER CHANNEL, so an unconditional line
+  /// would emit 64 of them for a whole-board copy -- the per-setting noise P36 exists to remove.
+  /// A clean copy is already in the change group as a diff. The group cannot answer "how many were
+  /// ATTEMPTED" when the writes never reached the board layer at all, which is what this says.
+  if( nFail )
+    SendLogMsg("Copy CH: " + QString::number(nFail) + " setting(s) failed");
+  return nFail == 0;
 }
 
 bool DigiSettingsPanel::CopyBoardSettings(){
@@ -3429,30 +3439,52 @@ bool DigiSettingsPanel::CopyBoardSettings(){
   /// the group reports the failures with their reasons.
   Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(digiToIndex),
       "Copy board settings from DIG:" + std::to_string(digiManager->GetSerialNumber(digiFromIndex)));
-  for( int i = 0; i < (int)digiManager->GetNChannels(0); i++){  /// bound = the chkChTo creation loop
-  if( chkChTo[i]->isChecked() ){
-    //Copy setting
-    for( int k = 0; k < (int) PHA::DIG::AllSettings.size(); k ++){
-      if( PHA::DIG::AllSettings[k].ReadWrite() != RW::ReadWrite ) continue;
-        if( ! digiManager->WriteValue(digiToIndex,  PHA::DIG::AllSettings[k],  digiManager->ReadValue(digiFromIndex, PHA::DIG::AllSettings[k])) ){
-          return false;
-          break;
-        }
-      }
-    }
+  /// BOARD settings are not per-channel, but this used to sit INSIDE the loop over the ticked
+  /// channels -- so a copy with 3 channels ticked wrote the whole board table three times, and
+  /// with NO channel ticked it wrote the board settings NOT AT ALL while still logging "done" and
+  /// returning true. "Copy Board Settings" is enabled as soon as two different boards are picked
+  /// (nothing requires a ticked channel: digiSettingsPanel.cpp:1325), and CopyWholeDigitizer
+  /// reaches it the same way. master:3168f7c.
+  ///
+  /// Also the TARGET board's own table rather than the global PHA list (see CopyChannelSettings),
+  /// and failures are counted rather than aborting the copy part-way.
+  Digitizer2Gen * to = digiManager->GetDigitizer(digiToIndex);  /// CheckDigitizersCanCopy() proved non-null
+  int nFail = 0;
+  for( const Reg & para : to->GetBoardSettings() ){
+    if( para.ReadWrite() != RW::ReadWrite ) continue;
+    if( ! digiManager->WriteValue(digiToIndex, para, digiManager->ReadValue(digiFromIndex, para)) ) nFail++;
   }
-  SendLogMsg("------ done");
-  return true;
+  /// The count in the summary line is master's; ours used to say "done" unconditionally, which is
+  /// what let a wholly-skipped board copy report success.
+  SendLogMsg(nFail == 0 ? "------ done"
+                       : "------ done, " + QString::number(nFail) + " setting(s) failed");
+  return nFail == 0;
 }
 
 bool DigiSettingsPanel::CopyWholeDigitizer(){
-  if( !CopyBoardSettings() ) return false;
+  if( !CheckDigitizersCanCopy() ) return false;
 
-  int digiTo =  cbCopyDigiTo->currentIndex();
+  const int digiFrom = cbCopyDigiFrom->currentIndex();
+  const int digiTo   = cbCopyDigiTo->currentIndex();
 
-  for( int ch = 0; ch < digiManager->GetNChannels(ID) ; ch ++){
-    if ( ! CopyChannelSettings(cbCopyDigiFrom->currentIndex(), ch, digiTo, ch ) ) return false;
+  /// One group for the whole operation; the inner per-copy groups nest into it -- BeginChangeGroup
+  /// counts depth, in BeginChangeGroup. This is master:13455f8 (P36), which our own
+  /// P36 port 2cc6e96 gave to CopyChannelSettings and CopyBoardSettings but NOT here: this function
+  /// did not have the shape it has now until d1236b7 gave it, so the group had nowhere to go.
+  Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(digiTo),
+      "Copy whole digitizer from DIG:" + std::to_string(digiManager->GetSerialNumber(digiFrom)));
+  bool allOK = CopyBoardSettings();
+  /// Bound by the TARGET's channel count. It used to be `GetNChannels(ID)`, and ID is the INQUIRY
+  /// tab's board selector (assigned from cbIQDigi, :1120/:1418) -- nothing to do with either copy
+  /// endpoint; the merge-base has `digi[ID]->GetNChannels()` verbatim. With two boards of different
+  /// sizes open, the board named in an unrelated combo decided how many channels got copied.
+  /// master:d1236b7 fixed that and the missing CheckDigitizersCanCopy() -- NOT 3168f7c, which is
+  /// where the other three defects in this file came from. (d1236b7 was reviewed as P37 and only
+  /// its spinbox placeholder guard was ported, §4j.)
+  /// Failures no longer abort: every channel is attempted and the return says whether all went in.
+  for( int ch = 0; ch < digiManager->GetNChannels(digiTo) ; ch ++){
+    if( !CopyChannelSettings(digiFrom, ch, digiTo, ch) ) allOK = false;
   }
 
-  return true;
+  return allOK;
 }
