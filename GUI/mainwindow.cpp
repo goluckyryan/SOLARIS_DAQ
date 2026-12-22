@@ -18,6 +18,11 @@
 //#include <QChartView>
 //#include <QValueAxis>
 #include <QStandardItemModel>
+#include <QTableWidget>          // PromptSettingsRestore's difference list
+#include <QHeaderView>
+#include <QCheckBox>
+#include <QDialogButtonBox>
+#include <QPushButton>
 #include <QApplication>
 #include <QDateTime>
 #include <QProcess>
@@ -964,6 +969,48 @@ void MainWindow::OpenDigitizers(){
   };
 
   nDigiConnected = 0;
+  /// Boards whose setting file turns out to differ from the board. Collected while the boards are
+  /// opened -- where the cache is known to equal the board -- and asked about ONCE, below, before any
+  /// panel is built. Neither mode writes a setting file to a board on its own initiative any more.
+  std::vector<SettingsRestore> pendingRestore;
+
+  /// Check path exists. Common to both modes now: the broker mode's diff reads this folder too, and
+  /// an "Update setting file" answer has to put the .bak somewhere.
+  QDir dir(expDataPath + "/Settings/");
+  if( !dir.exists() ) dir.mkpath(".");
+
+  /// Compare one connected board with the setting file it used to be loaded from blindly, and record
+  /// it as pending when they differ. ONE body for both modes: what the diff reads is settings memory,
+  /// and in standalone that is the board's own read, in broker mode the dummy that
+  /// DigiManager::ReadAllSettings() filled from the daemon's dump. Both are the board as of opening.
+  auto checkSettingFile = [&](int idx){
+    const std::string fw = digiManager->GetFPGAType(idx);
+    /// substr(4) on a firmware string shorter than that threw std::out_of_range. It cannot happen for
+    /// a board that answered ("DPP_PHA"), and this runs only for a connected one -- but the cost of
+    /// not assuming is one ternary, and the cost of being wrong is an exception out of OpenDigitizers.
+    const QString dpp = fw.size() > 4 ? QString::fromStdString(fw.substr(4)) : QString::fromStdString(fw);
+    const QString settingFile = expDataPath + "/Settings/setting_"
+                              + QString::number(digiManager->GetSerialNumber(idx)) + "_" + dpp + ".dat";
+
+    std::vector<Digitizer2Gen::SettingLine> lines;
+    if( !Digitizer2Gen::ReadSettingsFile(settingFile.toStdString().c_str(), lines) ){
+      LogMsg("No setting file <b>" + settingFile + "</b>; the board keeps its settings.");
+      digiManager->SetSettingFileName(idx, "");
+      return;
+    }
+    /// The name is remembered whether or not it differs, exactly as before: this is the file the
+    /// panel's Save button and the next run record will point at.
+    digiManager->SetSettingFileName(idx, settingFile.toStdString());
+
+    std::vector<Digitizer2Gen::SettingDiff> diffs = digiManager->DiffWithSettings(idx, lines);
+    if( diffs.empty() ){
+      LogMsg("Setting file <b>" + settingFile + "</b> matches the board.");
+      return;
+    }
+    LogMsg("Setting file <b>" + settingFile + "</b> differs from the board in "
+           + QString::number(diffs.size()) + " setting(s).");
+    pendingRestore.push_back({ idx, settingFile, std::move(lines), std::move(diffs) });
+  };
 
   if( useBrokerMode ){
     //===== Broker mode: connect and sync existing digitizers
@@ -1007,6 +1054,10 @@ void MainWindow::OpenDigitizers(){
         LogMsg("Syncing settings for Digi-" + QString::number(digiManager->GetSerialNumber(i)) + "...");
         digiManager->ReadAllSettings(i);
         LogMsg("Done.");
+        /// Broker mode never loaded a setting file at opening at all -- the board simply kept whatever
+        /// it had, and an operator who expected yesterday's settings got a silent no. Now it asks,
+        /// the same question standalone asks.
+        checkSettingFile(i);
       }
       int nCh = std::min((int) digiManager->GetNChannels(i), (int) MaxNumberOfChannel);
       oldAcceptedTimeNs[i] = 0;
@@ -1021,10 +1072,6 @@ void MainWindow::OpenDigitizers(){
     //===== Standalone mode
     LogMsg("<font style=\"color:blue;\">Opening " + QString::number(nDigi) + " Digitizers..... </font>");
 
-    //Check path exist
-    QDir dir(expDataPath + "/Settings/");
-    if( !dir.exists() ) dir.mkpath(".");
-
     for( int i = 0; i < nDigi; i++){
       LogMsg("IP : " + IPList[i] + " | " + QString::number(i+1) + "/" + QString::number(nDigi));
 
@@ -1033,24 +1080,12 @@ void MainWindow::OpenDigitizers(){
       if( digiManager->IsDigiConnected(idx) ){
         LogMsg("Opened digitizer : <font style=\"color:red;\">" + QString::number(digiManager->GetSerialNumber(idx)) + "</font>");
 
-        //*------ search for settings_XXX_YYY.dat
-        QString settingFile = expDataPath + "/Settings/setting_"
-                            + QString::number(digiManager->GetSerialNumber(idx)) + "_"
-                            + QString::fromStdString(digiManager->GetFPGAType(idx).substr(4)) + ".dat";
-        /// LOAD-SILENT, third site. This one ALREADY routed through DigiManager -- so it was never
-        /// the silent-write bug -- but it threw the answer away and reported success from
-        /// QFile::exists(), i.e. "the file is on disk" rather than "the board took it". Those are
-        /// different claims and only one of them is about the board. The reason is now logged.
-        std::string why;
-        const bool loaded = digiManager->LoadSettings(idx, settingFile.toStdString(), &why);
-        if( loaded ){
-          LogMsg("Found setting file <b>" + settingFile + "</b> and loading.");
-          digiManager->SetSettingFileName(idx, settingFile.toStdString());
-        }else{
-          LogMsg("<font style=\"color: red;\">Setting file <b>" + settingFile +
-                 "</b> not loaded: " + QString::fromStdString(why).toHtmlEscaped() + "</font>");
-          digiManager->SetSettingFileName(idx, "");
-        }
+        //*------ setting_<SN>_<DPP>.dat: COMPARE, write nothing yet.
+        /// This used to be LoadSettings() -- the whole file, every read/write line, pushed at the
+        /// board before the operator had seen anything. LOAD-SILENT (f3f968c) had made that answer
+        /// honest about whether the board was touched at all; the question of whether it SHOULD be is
+        /// what master:033f4c3 asks, and it is asked here once all the boards are open.
+        checkSettingFile(idx);
 
         nDigiConnected ++;
         if( maxNumChannelAcrossDigitizer < digiManager->GetNChannels(idx)) maxNumChannelAcrossDigitizer = digiManager->GetNChannels(idx);
@@ -1069,6 +1104,10 @@ void MainWindow::OpenDigitizers(){
     }
     nDigi = digiManager->GetNumDigitizers();
   }
+
+  /// One dialog for every board whose file differs, BEFORE the panels are built: they should show the
+  /// settings the boards end up with, not the ones they were opened with.
+  if( !pendingRestore.empty() ) PromptSettingsRestore(pendingRestore);
 
   if( nDigiConnected > 0 ){
     SetUpScalar();
@@ -1120,6 +1159,150 @@ void MainWindow::OpenDigitizers(){
 
   bnSOLSettings->setEnabled(CheckSOLARISpanelOK());
 
+}
+
+/// ------------------------------------------------------- open-time settings restore (master 033f4c3)
+/// The dialog that replaces "pour the file into the board at opening". Three answers, per board:
+/// restore (file -> board, differing settings only), update the file (board -> file, old kept as .bak),
+/// or keep both and change neither.
+///
+/// Three changes of substance from master, all because of what this branch is:
+///
+///  o The state is RE-FETCHED before any answer is acted on. The dialog is modal, and in broker mode a
+///    second client (solaris-cli, another GUI) can write this board while the operator reads the
+///    table; master's one-shot diff would then write a stale value over whatever arrived.
+///    DigiManager::ReadAllSettings() costs one bulk read and, in broker mode, re-reads the hardware
+///    into the DAEMON's cache as well -- which is what makes "board -> file" mean the board rather
+///    than the snapshot taken before the dialog.
+///
+///  o The writes go through DigiManager::ApplySettingDiffs, not master's raw path write. In broker
+///    mode there is no local board to write at all, and standalone this is the one place a write
+///    produces its read-back, its refusal reason and its change-log entry (the P36 lesson: report
+///    from where the truth is, which for a broker client is the RPC answer).
+///
+///  o "updated" is only claimed when the file is re-read and re-diffed afterwards. SaveSettings is
+///    void in both modes, so a refusal would otherwise be invisible -- the same shape as LOAD-SILENT,
+///    in the other direction.
+void MainWindow::PromptSettingsRestore(std::vector<SettingsRestore> & pending){
+
+  QDialog dialog(this);
+  dialog.setWindowTitle("Setting files differ from the boards");
+  dialog.resize(900, 600);
+  QVBoxLayout * layout = new QVBoxLayout(&dialog);
+
+  QLabel * info = new QLabel(
+      "These boards report settings that differ from their saved setting files.\n"
+      "Restore: write only the settings that differ to the board, so the board ends up as in the file.\n"
+      "Update setting file: write the board's settings into the file (e.g. the settings were changed\n"
+      "but not saved before the program closed). The old file is kept as <file>.bak.\n"
+      "Keep: change neither.", &dialog);
+  info->setTextFormat(Qt::PlainText);   // "<file>" is not a tag
+  layout->addWidget(info);
+
+  std::vector<QCheckBox *> restore;
+  int nRows = 0;
+  for( const SettingsRestore & r : pending ){
+    QCheckBox * cb = new QCheckBox("Digi-" + QString::number(digiManager->GetSerialNumber(r.digi)) + " : " + r.file
+                                   + "  (" + QString::number(r.diffs.size()) + " setting(s) differ)", &dialog);
+    cb->setChecked(true);
+    layout->addWidget(cb);
+    restore.push_back(cb);
+    nRows += (int) r.diffs.size();
+  }
+
+  QTableWidget * table = new QTableWidget(nRows, 4, &dialog);
+  table->setHorizontalHeaderLabels({"Board", "Parameter", "Board value", "File value"});
+  table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+  table->verticalHeader()->setVisible(false);
+  int row = 0;
+  for( const SettingsRestore & r : pending ){
+    const QString sn = "Digi-" + QString::number(digiManager->GetSerialNumber(r.digi));
+    for( const Digitizer2Gen::SettingDiff & d : r.diffs ){
+      table->setItem(row, 0, new QTableWidgetItem(sn));
+      table->setItem(row, 1, new QTableWidgetItem(QString::fromStdString(d.para)));
+      table->setItem(row, 2, new QTableWidgetItem(QString::fromStdString(d.boardValue)));
+      table->setItem(row, 3, new QTableWidgetItem(QString::fromStdString(d.fileValue)));
+      row ++;
+    }
+  }
+  table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+  layout->addWidget(table);
+
+  QDialogButtonBox * buttons = new QDialogButtonBox(&dialog);
+  QPushButton * bnRestore = buttons->addButton("Restore checked boards (file -> board)", QDialogButtonBox::AcceptRole);
+  QPushButton * bnUpdate  = buttons->addButton("Update checked setting files (board -> file)", QDialogButtonBox::ActionRole);
+  buttons->addButton("Keep both", QDialogButtonBox::RejectRole);
+  bnRestore->setDefault(true);
+  enum { Keep = 0, Restore = 1, Update = 2 };
+  connect(bnRestore, &QPushButton::clicked, &dialog, [&dialog](){ dialog.done(Restore); });
+  connect(bnUpdate,  &QPushButton::clicked, &dialog, [&dialog](){ dialog.done(Update); });
+  connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+  layout->addWidget(buttons);
+
+  const int choice = dialog.exec();
+  if( choice == Keep ){
+    LogMsg("Kept the boards' settings and the setting files as they are.");
+    return;
+  }
+
+  for( size_t k = 0; k < pending.size(); k++ ){
+    const SettingsRestore & r = pending[k];
+    const QString sn = QString::number(digiManager->GetSerialNumber(r.digi));
+    if( !restore[k]->isChecked() ){
+      LogMsg("Digi-" + sn + ": " + (choice == Update ? "setting file left as it is." : "kept the board's settings."));
+      continue;
+    }
+
+    /// Fresh before acting, for the reason in the header: whatever the table showed, the board is what
+    /// it is NOW. In broker mode this is a blocking bulk read of ~100k values -- one per board, after
+    /// the operator answered, which is the cheapest place it can honestly go.
+    digiManager->ReadAllSettings(r.digi);
+
+    if( choice == Update ){
+      const QString bak = r.file + ".bak";
+      QFile::remove(bak);
+      const bool backedUp = QFile::copy(r.file, bak);
+      QFile(r.file).setPermissions(QFile(r.file).permissions() | QFileDevice::WriteOwner);  // a read-only file cannot be updated
+      digiManager->SaveSettings(r.digi, r.file.toStdString());
+      /// Verified, not assumed: re-read what is on disk now and diff it against the board again. An
+      /// empty diff is the only evidence that the write happened AND wrote what the board has.
+      std::vector<Digitizer2Gen::SettingLine> now;
+      const bool matches = Digitizer2Gen::ReadSettingsFile(r.file.toStdString().c_str(), now)
+                           && digiManager->DiffWithSettings(r.digi, now).empty();
+      if( matches ){
+        LogMsg("Digi-" + sn + ": setting file <b>" + r.file + "</b> updated from the board"
+               + (backedUp ? " (old file kept as " + bak + ")." : "."));
+      }else{
+        /// In broker mode this is also the shape of a path the DAEMON cannot see: it writes where it
+        /// runs, so an unshared path leaves the local file untouched and the re-read shows the old
+        /// contents. Worth saying, because the message otherwise reads like a disk error.
+        LogMsg("<font style=\"color: red;\">Digi-" + sn + ": could not update <b>" + r.file + "</b>"
+               + (backedUp ? " (the old file is in " + bak + ")" : "")
+               + (digiManager->GetMode() == DigiManager::Mode::Broker
+                  ? " -- the broker writes that path where IT runs; check it is a shared location.</font>"
+                  : ".</font>"));
+      }
+      continue;
+    }
+
+    /// Restore: re-diff first, then write what still differs. A setting someone has meanwhile moved TO
+    /// the file's value is not written at all, which is both fewer writes and fewer lies.
+    const std::vector<Digitizer2Gen::SettingDiff> now = digiManager->DiffWithSettings(r.digi, r.lines);
+    if( now.empty() ){
+      LogMsg("Digi-" + sn + ": setting file <b>" + r.file + "</b> needs nothing -- the board already matches it.");
+      continue;
+    }
+    LogMsgNow("Digi-" + sn + ": restoring " + QString::number(now.size()) + " setting(s) from <b>" + r.file + "</b> ...");
+    int nWritten = 0;
+    const int nFail = digiManager->ApplySettingDiffs(r.digi, now,
+                          "Restore settings from " + QFileInfo(r.file).fileName().toStdString(), &nWritten);
+    if( nFail == 0 ){
+      LogMsg("Digi-" + sn + ": restored, " + QString::number(nWritten) + " setting(s) written.");
+    }else{
+      LogMsg("<font style=\"color: red;\">Digi-" + sn + ": " + QString::number(nFail) + " of " + QString::number(nWritten)
+             + " setting(s) refused by the board (see console).</font>");
+    }
+  }
 }
 
 void MainWindow::CloseDigitizers(bool closeRemote){

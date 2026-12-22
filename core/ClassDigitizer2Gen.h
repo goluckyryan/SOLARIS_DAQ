@@ -237,7 +237,8 @@ class Digitizer2Gen {
     unsigned int   GetFPGAVersion()  const {return FPGAVer;}
     unsigned int   GetCupVer()       const {return CupVer;}
 
-    void  SetDummy(unsigned int sn, unsigned short nCh = 64, std::string fpga = "DPP_PHA");
+    void  SetDummy(unsigned int sn, unsigned short nCh = 64, std::string fpga = "DPP_PHA",
+                   std::string model = "", unsigned int cupVer = 0);
     bool  IsDummy()     const {return isDummy;}
     bool  IsConnected() const {return isConnected;}
 
@@ -417,7 +418,37 @@ class Digitizer2Gen {
     void ReadAllSettings(); // read settings from digitier and save to memory
     int  SaveSettingsToFile(const char * saveFileName = NULL, bool setReadOnly = false); //Save settings from memory to text file
     int  ReadAndSaveSettingsToFile(const char * saveFileName = NULL); // ReadAllSettings + text file
-    bool LoadSettingsFromFile(const char * loadFileName = NULL); // Load settings, write to digitizer and save to memory
+    bool LoadSettingsFromFile(const char * loadFileName = NULL, int * nRefused = nullptr); // Load a file: write only what differs from memory, then re-read
+
+    /// ------------------------------------------------------------ the setting file as data
+    /// One line of a setting file, in the exact shape SaveSettingsToFile() writes: full parameter
+    /// path, RW code, id (where the value lives in this class's memory), value.
+    struct SettingLine { std::string para; int rw = 0; int id = -1; std::string value; };
+    /// A file entry whose value is not what the board reports. `id` and `index` are kept, not just
+    /// the path: a write is made as (table entry, index) so it goes through the normal path --
+    /// read-back, change log, and the setinrun refusal that says why the board would not take it.
+    /// master (033f4c3) writes by the path string, which has none of those three here.
+    struct SettingDiff { std::string para; int id = -1; int index = -1; std::string boardValue; std::string fileValue; };
+
+    /// Parse a setting file. Nothing is read from or written to a board; false if it cannot open.
+    static bool ReadSettingsFile(const char * fileName, std::vector<SettingLine> & lines);
+    /// The file's read/write entries whose value differs from memory. Entries with no place in
+    /// memory on this board are left out: a file from a bigger or different model is not a list of
+    /// differences, it is a file from a bigger or different model.
+    std::vector<SettingDiff> DiffWithSettings(const std::vector<SettingLine> & lines) const;
+    /// Bring the board to the file: write only what DiffWithSettings() reports. Returns the number
+    /// of refused writes; *nWritten gets the number of writes attempted.
+    int  ApplySettings(const std::vector<SettingLine> & lines, int * nWritten = nullptr);
+    /// Two setting strings the board treats as equal: numbers by value (within half a step when the
+    /// parameter has one -- the board stores DC offset 30 as 29.999), "A | B" source lists as sets,
+    /// anything else case-insensitively.
+    static bool SameSettingValue(const std::string & a, const std::string & b, double step = 0);
+    /// The setting table a file id points at, with the index its path carries (channel for a CH
+    /// setting, LVDS lane, VGA/Delay slot; -1 for a board parameter). Null where this board has no
+    /// such setting -- which is also how CachedValueForId() and StepForId() know to say "unknown".
+    const Reg * RegForId(int id, int * index = nullptr) const;
+    double StepForId(int id) const;
+    std::string CachedValueForId(int id, bool * known = nullptr) const;
 
 };
 

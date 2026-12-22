@@ -727,12 +727,19 @@ void BrokerServer::HandleLoadSettingsFile(const uint8_t* data, size_t len) {
   if (idx >= nDigi || !digi[idx]) { SendError("invalid digi index"); return; }
 
   std::lock_guard<std::mutex> lock(digiMutex[idx]);
-  bool ok = digi[idx]->LoadSettingsFromFile(fileName.empty() ? nullptr : fileName.c_str());
+  /// The count goes into the error string, because the client's only channel for a refused load is
+  /// this string and "LoadSettingsFromFile failed" does not distinguish the file it could not read
+  /// from a board that said no to part of it. DigiManager::LoadSettings surfaces it as `why`, and the
+  /// panel shows that to the operator.
+  int refused = 0;
+  bool ok = digi[idx]->LoadSettingsFromFile(fileName.empty() ? nullptr : fileName.c_str(), &refused);
   if (ok) {
     PublishStatusChange(EVT_SETTINGS_DIRTY, idx);   // bulk change -> clients re-fetch
     SendOK();
   } else {
-    SendError("LoadSettingsFromFile failed");
+    SendError(refused > 0 ? "LoadSettingsFromFile: board refused " + std::to_string(refused)
+                            + " setting(s)"
+                          : "LoadSettingsFromFile failed");
   }
 }
 

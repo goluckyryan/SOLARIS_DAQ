@@ -1,6 +1,9 @@
 #include "ClassDigitizer2Gen.h"
 
 #include <cstring>
+#include <cstdlib>   // strtol / atoi / atof -- the setting-file parser
+#include <cerrno>    // errno, for strtol's range report
+#include <climits>   // INT_MAX, the one bound an id has to fit to be an int again
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -88,12 +91,24 @@ void Digitizer2Gen::Initialization(){
 
 }
 
-void Digitizer2Gen::SetDummy(unsigned int sn, unsigned short nCh, std::string fpga){
+void Digitizer2Gen::SetDummy(unsigned int sn, unsigned short nCh, std::string fpga,
+                             std::string model, unsigned int cupVer){
 
   isDummy = true;
   serialNumber = sn;
   nChannels = nCh;
   FPGAType = fpga;
+  /// Model and firmware date, when the caller knows them (DigiManager in broker mode does: the
+  /// daemon reports both in the board info). Left alone otherwise, because the standalone dummy is
+  /// an UNREACHABLE board -- nothing has ever told us what it is, and inventing a model here would
+  /// be worse than an empty one.
+  ///
+  /// What they decide is which settings EXIST: SaveSettingsToFile() only writes the InputDelay lines
+  /// for a CupVer from 2023091800 on and not a VX2730, and the VGA lines only for a VX2745 in PHA, so
+  /// RegForId() has to apply the same two gates or it reads those ids as differences on a board that
+  /// cannot have them. In broker mode that meant a settings file from such a board diffed short.
+  if( !model.empty() ) ModelName = model;
+  if( cupVer != 0 )    CupVer   = cupVer;
   /// derived from the argument, not hardcoded: unlike master, our SetDummy() takes the firmware
   /// type, so a PSD dummy must not be decoded as PHA.
   isPSD = ( fpga == DPPType::PSD );
@@ -2405,98 +2420,259 @@ int Digitizer2Gen::ReadAndSaveSettingsToFile(const char *saveFileName){
   return SaveSettingsToFile(saveFileName);
 }
 
-bool Digitizer2Gen::LoadSettingsFromFile(const char * loadFileName){
+//^=================================  the setting file as data (master 033f4c3 + 2305dfd)
+///
+/// Everything in this block exists so a setting file can be COMPARED with a board instead of only
+/// poured into it. That is not a nicety here: opening the digitizers used to write the whole file to
+/// every board, unconditionally, so a board deliberately left different at the end of yesterday's
+/// run was erased this morning -- with no list of what had been changed and no chance to say no.
+/// master's answer is to parse the file, diff it against what the board itself reported, show the
+/// operator the difference, and write only the entries that differ, and only when asked. The dialog
+/// is MainWindow::PromptSettingsRestore; this is the data layer it stands on.
+
+/// Only a VX2745 running PHA has VGA settings -- in the sense that matters here: it is the condition
+/// SaveSettingsToFile() writes those lines under, so it is the condition under which their ids mean
+/// anything. A file from another model has no 9000-range lines at all; this model on other firmware
+/// would have them in the file and nowhere in memory.
+static bool FitsVGA(const std::string & model, const std::string & fpga){
+  return model == "VX2745" && fpga == DPPType::PHA;
+}
+
+bool Digitizer2Gen::ReadSettingsFile(const char * fileName, std::vector<SettingLine> & lines){
+  lines.clear();
+  FILE * f = fopen(fileName, "r");
+  if( !f ) return false;
+
+  char line[512];
+  while( fgets(line, sizeof(line), f) != NULL ){
+    SettingLine sl;
+    std::string idStr, rwStr;
+    char * token = std::strtok(line, "!");
+    int count = 0;
+    while( token != nullptr && count <= 3 ){
+      /// Trim the ENDS only. The old loader used remove_if() to strip every space in a token, which
+      /// also collapsed spaces INSIDE a value: "SwTrg | TestPulse" (the form ProgramChannels()
+      /// writes) came back as "SwTrg|TestPulse" and was written to the board in that shape.
+      token[std::strcspn(token, "\n")] = '\0';
+      char * beg = token;
+      while( *beg != '\0' && std::isspace((unsigned char) *beg) ) beg++;
+      char * end = beg + std::strlen(beg);
+      while( end > beg && std::isspace((unsigned char) *(end-1)) ) end--;
+      *end = '\0';
+      if( count == 0 ) sl.para = beg;
+      if( count == 1 ) rwStr = beg;
+      if( count == 2 ) idStr = beg;
+      if( count == 3 ) sl.value = beg;
+      count ++;
+      token = std::strtok(nullptr, "!");
+    }
+    if( count < 4 ) continue;                     // not a setting line: comment, blank, truncated
+    sl.rw = atoi(rwStr.c_str());
+
+    /// The id is taken literally or not at all. atoi() -- what the loader this replaces used, and what
+    /// master's ReadSettingsFile still does -- maps "abc", "" and "12x" all to 0, and id 0 is a REAL
+    /// setting: channel 0's first channel parameter. A stray line would then be diffed against that
+    /// parameter and, on a restore, WRITTEN to it. strtol with the end pointer checked makes a bad
+    /// line merely unknown (id -1, skipped by DiffWithSettings) instead of misdirected.
+    errno = 0;
+    char * rest = nullptr;
+    const long id = std::strtol(idStr.c_str(), &rest, 10);
+    const bool ok = !idStr.empty() && rest && *rest == '\0' && errno == 0 && id >= 0 && id <= INT_MAX;
+    sl.id = ok ? (int) id : -1;
+    if( !ok && !idStr.empty() ){
+      printf("Digitizer2Gen::%s | ignoring line with bad id |%s| (%s)\n", __func__,
+             idStr.c_str(), sl.para.c_str());
+    }
+    lines.push_back(sl);
+  }
+  fclose(f);
+  return true;
+}
+
+bool Digitizer2Gen::SameSettingValue(const std::string & a, const std::string & b, double step){
+  auto trim = [](std::string s){
+    size_t p = s.find_first_not_of(" \t"); if( p == std::string::npos ) return std::string();
+    return s.substr(p, s.find_last_not_of(" \t") - p + 1); };
+  auto lower = [](std::string s){ for( char & c : s ) c = (char) std::tolower((unsigned char) c); return s; };
+  const std::string x = trim(a), y = trim(b);
+  if( x == y ) return true;
+  /// numbers by value: "50" vs "50.000000", "1e3" vs "1000"
+  char * ex = nullptr; char * ey = nullptr;
+  const double dx = std::strtod(x.c_str(), &ex), dy = std::strtod(y.c_str(), &ey);
+  if( !x.empty() && !y.empty() && *ex == '\0' && *ey == '\0' ){
+    /// Half a step, not an absolute epsilon: the board keeps DC offset 30 as 29.999, and a tolerance
+    /// loose enough for that would call 0.001 and 0.002 the same setting on a parameter whose step
+    /// IS 0.001. The 1e-9 floor exists only so a step-less parameter still tells 0 from 1e-12.
+    const double tol = std::max( step > 0 ? 0.5 * step * (1 - 1e-9) : 0.0, 1e-9 + 1e-7 * std::max(std::fabs(dx), std::fabs(dy)) );
+    return std::fabs(dx - dy) <= tol;
+  }
+  /// source lists: "TrgIn | SwTrg" == "SwTrg|TrgIn". Order is not meaningful to the board -- it is a
+  /// set written into one parameter -- so a re-save must not read as a change.
+  if( x.find('|') != std::string::npos || y.find('|') != std::string::npos ){
+    auto split = [&](const std::string & s){
+      std::vector<std::string> v;
+      size_t p = 0;
+      while( true ){
+        const size_t q = s.find('|', p);
+        v.push_back(lower(trim(s.substr(p, q == std::string::npos ? std::string::npos : q - p))));
+        if( q == std::string::npos ) break;
+        p = q + 1;
+      }
+      std::sort(v.begin(), v.end());
+      return v;
+    };
+    return split(x) == split(y);
+  }
+  return lower(x) == lower(y);
+}
+
+const Reg * Digitizer2Gen::RegForId(int id, int * index) const {
+  if( index ) *index = -1;
+  if( id < 0 ) return nullptr;
+
+  if( id < 7000 ){
+    const int ch = id / 100, slot = id % 100;
+    /// chValue[ch] is sized to chSettingTable by SetChSettingTable(), never one without the other
+    /// (ClassDigitizer2Gen.h:155), so one bound would do -- but check the array this goes on to index
+    /// (CachedValueForId reads chValue[ch]) as well as the table the Reg is read from.
+    if( ch < nChannels && ch < MaxNumberOfChannel && slot < (int) chSettingTable.size() ){
+      if( index ) *index = ch;
+      return &chSettingTable[slot];
+    }
+  }else if( id < 8000 ){
+    const int lane = (id - 7000) % 4, row = (id - 7000) / 4;    // written as 7000 + 4*row + lane
+    if( lane < (int)(sizeof LVDSSettings / sizeof LVDSSettings[0])
+        && row < (int) LVDSSettings[lane].size() ){
+      if( index ) *index = lane;
+      return &LVDSSettings[lane][row];
+    }
+  }else if( id < 9000 ){
+    if( id - 8000 < (int) boardSettings.size() ){
+      return &boardSettings[id - 8000];              // a board parameter's path carries no index
+    }
+  }else if( id < 9050 ){
+    if( id - 9000 < (int)(sizeof VGASetting / sizeof VGASetting[0]) && FitsVGA(ModelName, FPGAType) ){
+      if( index ) *index = id - 9000;
+      return &VGASetting[id - 9000];
+    }
+  }else{                                             // 9050 and up: the InputDelay group
+    /// The same firmware gate SaveSettingsToFile() writes these under. An id in this range on a board
+    /// that cannot have InputDelay is not a difference: it is a line from a different board.
+    if( CupVer >= 2023091800 && ModelName != "VX2730"
+        && id - 9050 < (int)(sizeof InputDelay / sizeof InputDelay[0]) ){
+      if( index ) *index = id - 9050;
+      return &InputDelay[id - 9050];
+    }
+  }
+  return nullptr;
+}
+
+double Digitizer2Gen::StepForId(int id) const {
+  const Reg * r = RegForId(id);
+  if( r == nullptr ) return 0;
+  const ANSTYPE t = r->GetAnswerType();
+  if( (t != ANSTYPE::INTEGER && t != ANSTYPE::FLOAT) || r->GetAnswers().size() < 3 ) return 0;
+  return atof(r->GetAnswers()[2].first.c_str());
+}
+
+std::string Digitizer2Gen::CachedValueForId(int id, bool * known) const {
+  int index = -1;
+  const Reg * r = RegForId(id, &index);
+  if( known ) *known = (r != nullptr);
+  if( r == nullptr ) return "";
+  /// A channel parameter's VALUE is not in the table: chSettingTable holds one Reg per SETTING,
+  /// shared by all channels, and the values live per channel in chValue[]. Every other group keeps
+  /// its value in its own Reg. That is the one place this differs from master's same-named function,
+  /// and it differs because this class stores channel values that way (see GetChValue()).
+  if( r->GetType() == TYPE::CH ) return GetChValue(index, id % 100);
+  return r->GetValue();
+}
+
+std::vector<Digitizer2Gen::SettingDiff> Digitizer2Gen::DiffWithSettings(const std::vector<SettingLine> & lines) const {
+  std::vector<SettingDiff> diffs;
+  for( const SettingLine & l : lines ){
+    if( l.rw != RW::ReadWrite || l.id < 0 ) continue;           // read-only lines are never written
+    bool known = false;
+    const std::string cur = CachedValueForId(l.id, &known);
+    if( !known || SameSettingValue(cur, l.value, StepForId(l.id)) ) continue;
+    int index = -1;
+    RegForId(l.id, &index);
+    diffs.push_back({ l.para, l.id, index, cur, l.value });
+  }
+  return diffs;
+}
+
+int Digitizer2Gen::ApplySettings(const std::vector<SettingLine> & lines, int * nWritten){
+  int nW = 0, nFail = 0;
+  for( const SettingDiff & d : DiffWithSettings(lines) ){
+    nW ++;
+    if( !WriteValue(d.para.c_str(), d.fileValue.c_str(), false) ){
+      nFail ++;
+      printf("ApplySettings|%d| REFUSED %s = %s\n", serialNumber, d.para.c_str(), d.fileValue.c_str());
+    }
+  }
+  /// The writes above do not put the read-back into memory: re-read, so memory holds what the board
+  /// ACTUALLY took -- which is what the panel, and the next diff, are going to trust.
+  if( nW > 0 && isConnected ) ReadAllSettings();
+  if( nWritten ) *nWritten = nW;
+  return nFail;
+}
+
+bool Digitizer2Gen::LoadSettingsFromFile(const char * loadFileName, int * nRefused){
 
   if( loadFileName != NULL) settingFileName = loadFileName;
+  /// Zeroed UP FRONT: every path out of this function then leaves a truthful count, including the
+  /// not-connected one, where "0 refused" means "nothing was written at all" -- which is exactly
+  /// what it means.
+  if( nRefused ) *nRefused = 0;
 
-  FILE * loadFile = fopen(settingFileName.c_str(), "r");
-
-  if( loadFile ){
-    printf("Opened %s\n", settingFileName.c_str());
-    std::string para;
-    std::string readWrite;
-    std::string idStr;
-    std::string value;
-
-    char line[512];
-    while(fgets(line, sizeof(line), loadFile) != NULL){
-
-      //printf("%s", line);
-      char* token = std::strtok(line, "!");
-      int count = 0;
-      while( token != nullptr){
-
-        /// Trim the ends only. This used to remove_if() every space in the token, which also
-        /// collapsed spaces INSIDE a value: a multi-source setting saved as "SwTrg | TestPulse"
-        /// (the form ProgramChannels() writes) came back as "SwTrg|TestPulse" and was written to
-        /// the board in that shape.
-        size_t len = std::strcspn(token, "\n");
-        token[len] = '\0';
-
-        char * beg = token;
-        while( *beg != '\0' && std::isspace((unsigned char) *beg) ) beg++;
-        char * end = beg + std::strlen(beg);
-        while( end > beg && std::isspace((unsigned char) *(end-1)) ) end--;
-        *end = '\0';
-        token = beg;
-
-        if( count == 0 ) para = token;
-        if( count == 1 ) readWrite = token;
-        if( count == 2 ) idStr = token;
-        if( count == 3 ) value = token;
-        if( count > 3) break;
-
-        count ++;
-        token = std::strtok(nullptr, "!");
-      }
-
-      int id = atoi(idStr.c_str());
-      /// A malformed or missing id used to fall through to the channel branch and index with a
-      /// negative value. Only the upper bounds were ever checked.
-      if( id < 0 ){
-        printf("Digitizer2Gen::%s | ignoring line with bad id |%s| (%s)\n", __func__,
-               idStr.c_str(), para.c_str());
-      }else if( id < 7000){ // channel
-        int ch = id / 100;
-        int index = id - ch * 100;
-        if( ch < nChannels && index >= 0 && index < (int) chValue[ch].size() )
-          chValue[ch][index] = value.c_str();
-        //printf("-------id : %d, ch: %d, index : %d\n", id,  ch, index);
-        //printf("%s|%d|%d|%s|\n", chSettings[ch][index].GetFullPara(ch).c_str(),
-        //                         chSettings[ch][index].ReadWrite(), id,
-        //                         chSettings[ch][index].GetValue().c_str());
-
-      }else if ( 7000 <= id && id < 8000){ // LVDS
-        int index = (id-7000) % 4;
-        int ch = (id-7000) / 4;
-        if( index < 4 && ch < (int) LVDSSettings[index].size() )
-          LVDSSettings[index][ch].SetValue(value.c_str());
-
-      }else if ( 8000 <= id && id < 9000){ // board
-        if( id - 8000 < (int) boardSettings.size() )
-          boardSettings[id - 8000].SetValue(value.c_str());
-        //printf("%s|%d|%d|%s\n", boardSettings[id-8000].GetFullPara().c_str(),
-        //                        boardSettings[id-8000].ReadWrite(), id,
-        //                        boardSettings[id-8000].GetValue().c_str());
-      }else if ( 9000 <= id && id < 9050){ // vga
-        if( id - 9000 < 4 && ModelName == "VX2745" && FPGAType == DPPType::PHA )
-          VGASetting[id - 9000].SetValue(value.c_str());
-      }else if ( id >= 9050 ){ // group
-        if( CupVer >= 2023091800 && ModelName != "VX2730" && id - 9050 < 16 )
-          InputDelay[id - 9050].SetValue(value.c_str());
-      }
-      //printf("%s|%s|%d|%s|\n", para.c_str(), readWrite.c_str(), id, value.c_str());
-      if( readWrite == "2" && isConnected)  WriteValue(para.c_str(), value.c_str(), false);
-    }
-
-    fclose(loadFile);
-    return true;
-  }else{
+  std::vector<SettingLine> lines;
+  if( !ReadSettingsFile(settingFileName.c_str(), lines) ){
     printf("Fail to opened %s\n", settingFileName.c_str());
+    return false;
+  }
+  printf("Opened %s\n", settingFileName.c_str());
+
+  /// Not connected (a dummy, or a board closed under us): there is nothing to write, so the file's
+  /// values go into memory and the panel shows the file. This is the ONE case where memory stops
+  /// being the board -- which is exactly why DigiManager::LoadSettings refuses a dummy rather than
+  /// passing this `true` on (LOAD-SILENT, f3f968c).
+  if( !isConnected ){
+    int nApplied = 0, nUnknown = 0;
+    for( const SettingLine & l : lines ){
+      int index = -1;
+      const Reg * r = RegForId(l.id, &index);
+      if( r == nullptr ){ nUnknown++; continue; }              // no place for it on this board
+      if( r->GetType() == TYPE::CH ) chValue[index][l.id % 100] = l.value;
+      else const_cast<Reg *>(r)->SetValue(l.value.c_str());
+      nApplied++;
+    }
+    /// Counted, because "the file was loaded" and "the file was loaded, and 40 of its lines are for
+    /// a different model than this board" are two different statements, and the second one is the
+    /// case where the panel ends up showing something the file did not say.
+    printf("LoadSettingsFromFile|%d| not connected: %d value(s) into memory, %d line(s) unknown to "
+           "this board -- '%s'\n", serialNumber, nApplied, nUnknown, settingFileName.c_str());
+    return true;
   }
 
-  return false;
-  
+  /// Connected: memory is the board, so only the entries that DIFFER need writing. The wholesale
+  /// write this replaces cost one CAEN write per line -- several hundred, for a file that in practice
+  /// matches the board almost everywhere.
+  int nWritten = 0;
+  const int nFail = ApplySettings(lines, &nWritten);
+  printf("LoadSettingsFromFile|%d| %d setting(s) differed from the board and were written -- '%s'\n",
+         serialNumber, nWritten, settingFileName.c_str());
+  /// A refused write means the load did not happen, which is not a detail to bury in the console:
+  /// fail, and hand the count to the caller so its message can say why (DigiManager::LoadSettings
+  /// puts it in `why`, and the panel shows that).
+  if( nFail > 0 ){
+    printf("LoadSettingsFromFile|%d| %d write(s) REJECTED by the board -- '%s'\n",
+           serialNumber, nFail, settingFileName.c_str());
+    if( nRefused ) *nRefused = nFail;
+    return false;
+  }
+  return true;
+
 }
 
 /// Every index is bounded here. The arrays have very different lengths -- chSettings[64],

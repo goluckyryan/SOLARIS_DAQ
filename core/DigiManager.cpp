@@ -59,7 +59,8 @@ int DigiManager::Connect(const std::string& cmdEndpoint, const std::string& pubE
     // Create a local dummy Digitizer2Gen for UI construction
     // Set correct channel count and FPGA type to match the real digitizer
     digi[i] = new Digitizer2Gen();
-    digi[i]->SetDummy(infoCache[i].serialNumber, infoCache[i].nChannels, infoCache[i].fpgaType);
+    digi[i]->SetDummy(infoCache[i].serialNumber, infoCache[i].nChannels, infoCache[i].fpgaType,
+                      infoCache[i].modelName, infoCache[i].cupVersion);
   }
 
   return 0;
@@ -97,7 +98,8 @@ int DigiManager::OpenDigitizer(const std::string& url) {
       // Create local dummy for UI construction (settings panel, etc.)
       if (!digi[idx]) {
         digi[idx] = new Digitizer2Gen();
-        digi[idx]->SetDummy(infoCache[idx].serialNumber, infoCache[idx].nChannels, infoCache[idx].fpgaType);
+        digi[idx]->SetDummy(infoCache[idx].serialNumber, infoCache[idx].nChannels, infoCache[idx].fpgaType,
+                            infoCache[idx].modelName, infoCache[idx].cupVersion);
       }
     }
     return idx;
@@ -533,13 +535,19 @@ bool DigiManager::LoadSettings(int d, const std::string& fileName, std::string* 
   if (mode == Mode::Standalone) {
     if (!digi[d]) return refuse("no digitizer object");
     /// The dummy is the case the panel used to silently "succeed" on. Its LoadSettingsFromFile()
-    /// parses the file, fills the in-memory tables and returns true -- and its one board write is
-    /// `if (readWrite == "2" && isConnected)`, which a dummy never satisfies (SetDummy does not set
-    /// it). Reporting that as a load would be the original lie, just moved up a layer.
+    /// parses the file, fills the in-memory tables and returns true -- and a dummy never writes a
+    /// setting to hardware (the write branch of that function is behind isConnected, which SetDummy
+    /// does not set). Reporting that as a load would be the original lie, just moved up a layer.
     if (digi[d]->IsDummy())
       return refuse("this process holds a dummy, not the board -- the file was parsed into local memory only");
-    if (!digi[d]->LoadSettingsFromFile(fileName.empty() ? NULL : fileName.c_str()))
+    int refused = 0;
+    if (!digi[d]->LoadSettingsFromFile(fileName.empty() ? NULL : fileName.c_str(), &refused)){
+      /// Two different failures, and the operator cannot act on them the same way: an unreadable file
+      /// versus a board that said no to some of it. Before the count was plumbed through, both came
+      /// out as "file unreadable?", which sends you to check a file that was fine.
+      if (refused > 0) return refuse(std::to_string(refused) + " setting(s) were refused by the board (see console)");
       return refuse("LoadSettingsFromFile failed (file unreadable?)");
+    }
     return true;
   }
 
@@ -550,6 +558,49 @@ bool DigiManager::LoadSettings(int d, const std::string& fileName, std::string* 
   if (client->LoadSettingsFile(d, fileName)) return true;
   return refuse("broker refused: " + (client->GetLastError().empty() ? std::string("no error string")
                                                                      : client->GetLastError()));
+}
+
+std::vector<Digitizer2Gen::SettingDiff> DigiManager::DiffWithSettings(
+    int d, const std::vector<Digitizer2Gen::SettingLine> & lines) const {
+  if (d < 0 || d >= nDigi || !digi[d]) return {};
+  /// The same object in both modes, deliberately: standalone's is the board's own memory, broker's is
+  /// the dummy fed by ReadAllSettings()'s dump. Both are settings MEMORY, which is what the diff
+  /// compares against -- and both stop being "the board" the moment anyone writes without a
+  /// read-back, hence the precondition in the header.
+  return digi[d]->DiffWithSettings(lines);
+}
+
+int DigiManager::ApplySettingDiffs(int d, const std::vector<Digitizer2Gen::SettingDiff> & diffs,
+                                   const std::string & logTitle, int * nWritten) {
+  if (d < 0 || d >= nDigi) return (int) diffs.size();
+  Digitizer2Gen * dg = digi[d];
+
+  /// One change-log entry for the whole restore, so the log says "the settings came from setting_
+  /// 46789_PHA.dat" rather than fifty separate widget-shaped lines. Nestable and cheap; in broker
+  /// mode the per-write report comes from DigiManager::WriteValue, which honours an open group.
+  Digitizer2Gen::ChangeGroup group(dg, logTitle);
+
+  int nW = 0, nFail = 0;
+  for (const auto & df : diffs) {
+    const Reg * reg = dg ? dg->RegForId(df.id) : nullptr;
+    if (!reg){
+      /// The diff was produced FROM this board's tables, so a null here means the tables changed
+      /// between the diff and the restore -- e.g. a firmware-type refresh landed in between. Writing
+      /// the path string anyway would aim at whatever that path means now, so refuse the line and
+      /// count it: the operator sees "N of M refused", and the console names it.
+      nFail++;
+      printf("ApplySettingDiffs | digi %d | id %d (%s) has no place in this board any more, skipped\n",
+             d, df.id, df.para.c_str());
+      continue;
+    }
+    nW++;
+    if (!WriteValue(d, *reg, df.fileValue, df.index)) {
+      nFail++;
+      printf("ApplySettingDiffs | digi %d | REFUSED %s = %s\n", d, df.para.c_str(), df.fileValue.c_str());
+    }
+  }
+  if (nWritten) *nWritten = nW;
+  return nFail;
 }
 
 void DigiManager::SetSettingFileName(int d, const std::string& fileName) {
@@ -771,5 +822,6 @@ void DigiManager::RefreshDigiInfo(int index) {
   infoCache[index].nChannels    = info.nChannels;
   infoCache[index].tick2ns      = info.tick2ns;
   infoCache[index].fpgaVersion  = info.fpgaVersion;
+  infoCache[index].cupVersion   = info.cupVersion;   // the daemon has been sending it all along
   infoCache[index].isConnected  = info.isConnected;
 }

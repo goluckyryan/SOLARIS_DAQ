@@ -132,6 +132,22 @@ signals :
 
 private:
 
+  /// ---------------------------------------------------------- open-time settings restore (master 033f4c3)
+  /// A board whose saved setting file differs from what the board itself reported when it was opened.
+  /// Declared here, not in the slot section: the vector of these is a parameter type, and nothing
+  /// needs to invoke it across a connection.
+  struct SettingsRestore {
+    int digi;
+    QString file;
+    std::vector<Digitizer2Gen::SettingLine> lines;
+    std::vector<Digitizer2Gen::SettingDiff> diffs;
+  };
+  /// ONE dialog for all such boards: the differences as a table, a per-board checkbox, and three
+  /// answers -- restore (file -> board, only the differing settings), update the file (board -> file,
+  /// old file kept as .bak), or keep both and change neither. Called before the panels are built, so
+  /// what the operator sees in the panel afterwards is what the board ended up with.
+  void PromptSettingsRestore(std::vector<SettingsRestore> & pending);
+
   DigiManager * digiManager;
   unsigned short nDigi;
   unsigned short nDigiConnected = 0;

@@ -81,6 +81,24 @@ public:
   /// dummy's "failure" as a regression. The pure-cache round trip is still testable by calling
   /// Digitizer2Gen::LoadSettingsFromFile() directly, which is what check_ch_setting_table does.
   bool        LoadSettings(int digi, const std::string& fileName, std::string* why = nullptr);
+  /// ---------------------------------------------------- setting file vs board (open-time restore)
+  /// The file is parsed once and kept; the two calls below are then pure comparisons of it with what
+  /// the board reported. Both work in EITHER mode, which is why they are here and not just on the
+  /// digitizer object: the diff reads settings MEMORY, and in broker mode this process's memory is
+  /// the dummy's cache -- filled by the bulk dump ReadAllSettings() pulls from the daemon as the
+  /// board is opened. So cache == board at that moment in both modes, which is the precondition the
+  /// diff needs. If something has written since, call ReadAllSettings() again first.
+  std::vector<Digitizer2Gen::SettingDiff> DiffWithSettings(
+      int digi, const std::vector<Digitizer2Gen::SettingLine> & lines) const;
+  /// Write a diff list -- the restore the operator agreed to. ONE entry point on purpose: in broker
+  /// mode the board write happens in the daemon and answers as (requested, readback, status), and in
+  /// standalone it happens here with a read-back; DigiManager::WriteValue is the one place both are
+  /// reported honestly (change log, refusal reason, setinrun guard). master's ApplySettings writes
+  /// raw paths because it has only the one process; doing the same here would log the cache write as
+  /// if it were the board, which is the P36 mistake in a new place.
+  /// Returns the number of writes the board refused; *nWritten counts what was attempted.
+  int         ApplySettingDiffs(int digi, const std::vector<Digitizer2Gen::SettingDiff> & diffs,
+                                const std::string & logTitle, int * nWritten = nullptr);
   void        SetSettingFileName(int digi, const std::string& fileName);
   std::string GetSettingFileName(int digi) const;
 
@@ -153,6 +171,11 @@ private:
     uint16_t nChannels = 0;
     uint16_t tick2ns = 0;
     uint32_t fpgaVersion = 0;
+    /// The firmware date. Not decoration: it and modelName decide which settings a board HAS (the
+    /// InputDelay group only from 2023091800 on and not on a VX2730, the VGA ones only on a VX2745
+    /// in PHA), so the local dummy needs them to decode a setting file's ids the way the daemon's own
+    /// object does. See Digitizer2Gen::RegForId.
+    uint32_t cupVersion = 0;
     bool isConnected = false;
     bool isDummy = false;
     std::string settingFileName;

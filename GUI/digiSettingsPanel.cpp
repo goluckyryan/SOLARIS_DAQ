@@ -2423,8 +2423,9 @@ void DigiSettingsPanel::LoadSettings(){
   leSettingFile[ID]->setText(fileName);
   //TODO ==== check is the file valid;
 
-  /// The whole file is one change-log entry: LoadSettingsFromFile writes every line and then
-  /// re-reads memory, so the group's comparison lists exactly what the load moved. A file can
+  /// The whole file is one change-log entry: LoadSettingsFromFile writes only the lines that differ
+  /// from the board and re-reads memory when it wrote anything, so the group's comparison lists
+  /// exactly what the load moved. A file can
   /// touch dozens of settings -- the summary goes on screen, the full list to the log file. P36.
   /// P36's before/after diff is what made the old bug visible; the group is kept, with a caveat.
   /// In BROKER MODE the writes happen in the BROKER process, so no group is begun where the writes
