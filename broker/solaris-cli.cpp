@@ -972,8 +972,13 @@ static int ExecuteCommand(const std::string& line, BrokerClient& client, bool ec
   else if (cmd == "stop") {
     if (tok.size() < 2) { printf("Usage: stop <digi|all>\n"); return 0; }
     int digiIdx = (tok[1] == "all") ? 0xFF : atoi(tok[1].c_str());
-    client.StopACQ(digiIdx);
+    const std::string late = client.StopACQ(digiIdx);
     printf("ACQ stopped.\n");
+    /// The boards the daemon could not drain in time. A scripted run has nobody watching the
+    /// terminal at 3 am, so this belongs in its stdout, not only in the DAQ log.
+    if (!late.empty())
+      printf("INCOMPLETE DATA: Digi-%s still draining past the %d s cap; its data tail is unverified.\n",
+             late.c_str(), DrainTimeoutMs / 1000);
   }
   else if (cmd == "status") {
     auto st = client.GetACQStatus();

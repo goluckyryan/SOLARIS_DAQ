@@ -120,6 +120,13 @@ private slots:
   QString BuildElogMsg(ElogSection sec, QString * subject = nullptr, QString * category = nullptr);
 
   void WriteRunTimeStampDat(bool isStartRun, QString timeStr);
+  /// Terminates the row WriteRunTimeStampDat() began for a stop run, putting the run's outcome in
+  /// a field of its own. Separate call because RunTimeStamp.csv is read as a table and the outcome
+  /// has to land in a COLUMN, which means the row cannot be finished when the stop time is
+  /// written. Unlike master this branch already knows the outcome at that point -- DigiManager owns
+  /// the drain wait -- but the split is kept anyway: master's runs and ours go into the same
+  /// experiment directory, and a csv whose stop rows are 4 fields here and 5 there is unusable.
+  void CloseRunTimeStampRow(const QString & note);
 
 signals :
 
@@ -195,6 +202,13 @@ private:
   QString startComment;
   QString stopComment;
   QString appendComment;
+  /// Non-empty when a board was still draining at the drain cap (DrainTimeoutMs, macro.h), so the
+  /// run's files cannot be certified complete. Set by StopACQ(), cleared by StartACQ(), and it
+  /// leaves this session three ways: folded into stopComment (elog <StopComment>/<RunComment> and
+  /// the RunTimeStamp files), as its own RunTimeStamp.csv field, and as the elog <DrainWarning>
+  /// var. master's same-named member (9cbd0ae); the wording differs because this branch does not
+  /// force-stop the thread, it warns and keeps waiting.
+  QString drainWarning;
   bool needManualComment;
   bool isACQRunning;
   QTimer * runTimer;

@@ -30,6 +30,7 @@ int BrokerClient::Connect(const std::string& cmdEndpoint,
 
   // Set send/recv timeouts (shorter for probe/ping, normal for full connection)
   int timeout = pubEndpoint.empty() ? 1000 : 5000;
+  reqTimeoutMs = timeout;   // StopACQ borrows a longer one and restores THIS
   zmq_setsockopt(zmqReq, ZMQ_SNDTIMEO, &timeout, sizeof(timeout));
   zmq_setsockopt(zmqReq, ZMQ_RCVTIMEO, &timeout, sizeof(timeout));
 
@@ -262,11 +263,28 @@ void BrokerClient::StartACQ(int digiIndex, int dataFormat, bool saveData,
   CheckOK(SendRequest(req));
 }
 
-void BrokerClient::StopACQ(int digiIndex) {
+void BrokerClient::SetRecvTimeout(int ms) {
+  if (zmqReq) zmq_setsockopt(zmqReq, ZMQ_RCVTIMEO, &ms, sizeof(ms));
+}
+
+std::string BrokerClient::StopACQ(int digiIndex) {
   std::vector<uint8_t> req;
   PackHeader(req, REQ_STOP_ACQ);
   PackU8(req, static_cast<uint8_t>(digiIndex));
-  CheckOK(SendRequest(req));
+
+  /// Stop is the one request whose service time is not the network: the handler waits for every
+  /// board's read thread to drain, capped at DrainTimeoutMs, so the ordinary socket timeout is
+  /// SHORTER than a legitimate answer. And a REQ reply that is missed is not merely lost -- the
+  /// request stays unsettled, the next SendRequest gets THIS reply, and every command after it is
+  /// answered with the wrong reply. Wait past the daemon's own cap plus slack for its file close.
+  SetRecvTimeout(StopReplyTimeoutMs);
+  auto rsp = SendRequest(req);
+  SetRecvTimeout(reqTimeoutMs);
+
+  if (!CheckOK(rsp)) return "";   /// the failure itself is in lastError, as every other command
+
+  /// Optional payload on RSP_OK: the boards that did not drain in time (PackOK/UnpackOKNote).
+  return UnpackOKNote(rsp);
 }
 
 BrokerClient::ACQStatus BrokerClient::GetACQStatus() {

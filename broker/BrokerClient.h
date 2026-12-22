@@ -74,7 +74,10 @@ public:
   //=== Acquisition control
   void StartACQ(int digiIndex, int dataFormat, bool saveData,
                 const std::string& fileNameBase = "");
-  void StopACQ(int digiIndex);
+  /// Blocks until the daemon's own drain wait is over, so it is the slowest request here -- see
+  /// the timeout handling at its definition. Returns the serial numbers the daemon could not drain
+  /// inside its cap, "/"-joined, empty when every board came in on time.
+  std::string StopACQ(int digiIndex);
   struct ACQStatus {
     int nDigi;
     bool acqOn[MaxNumberOfDigitizer];
@@ -158,6 +161,11 @@ private:
 
   bool connected;
   std::string lastError;
+
+  /// The socket timeout chosen by Connect() (ping/probe is short, a real connection is not), kept
+  /// so a single request can borrow a longer one and put the default back. See StopACQ.
+  int reqTimeoutMs = 5000;
+  void SetRecvTimeout(int ms);
 
   // Subscription thread
   std::thread subThread;

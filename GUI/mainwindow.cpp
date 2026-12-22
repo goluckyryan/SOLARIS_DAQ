@@ -483,6 +483,10 @@ MainWindow::~MainWindow(){
 int MainWindow::StartACQ(){
 
   ACQStopButtonPressed = false;
+  /// A run must never be blamed for the previous run's drain failure. StopACQ() clears this before
+  /// recomputing too, so each run is guarded twice: at the stop that records it and at the start
+  /// that forgets it (master's pair, 9cbd0ae).
+  drainWarning.clear();
 
   //=============== free space on the raw-data disk: a saving run needs at least MinFreeSpaceGB
   /// Checked FIRST, so a refused start burns no run number and asks for no comment. A run that
@@ -726,14 +730,35 @@ void MainWindow::StopACQ(){
   if ( singleHistograms ) singleHistograms->stopTimer();
 
   //=============== Stop digitizer
+  /// Serial numbers of the boards whose read thread was still draining at the cap. Collected here,
+  /// the only place the fact exists, because the loss has to land in the run record below and not
+  /// only in this session's log panel (master:9cbd0ae).
+  QStringList drainFailedSN;
   for( int i = nDigi - 1; i >= 0; i--){
     if( digiManager->IsDummy(i) ) continue;
-    digiManager->StopACQ(i);
+    std::string missed;
+    digiManager->StopACQ(i, &missed);
+    if( !missed.empty() ) drainFailedSN << QString::fromStdString(missed); // broker mode: already "/"-joined
     if( !useBrokerMode ){
       Digitizer2Gen::ChangeGroup group(digiManager->GetDigitizer(i), "Stop Run : WaveSaving back to OnRequest");
       digiManager->WriteValue(i, PHA::CH::WaveSaving, "OnRequest", -1);
     }
   }
+
+  drainWarning.clear();
+  if( chkSaveRun->isChecked() && !drainFailedSN.isEmpty() ){
+    const bool many = drainFailedSN.size() > 1;
+    drainWarning = "INCOMPLETE DATA: digi-" + drainFailedSN.join("/")
+                 + " had not finished draining " + QString::number(DrainTimeoutMs / 1000)
+                 + " s after the stop command; the tail of "
+                 + (many ? "those files is" : "that file is") + " unverified.";
+    /// Folded into stopComment because that is what carries text out of here: the elog's
+    /// <StopComment>/<RunComment> (and its built-in fallback), both RunTimeStamp files, and the
+    /// influx run line. leRunComment shows it in the window for the next run to be seen.
+    stopComment += " [" + drainWarning + "]";
+    leRunComment->setText(stopComment);
+  }
+
   isACQRunning = false;
   lbScalarACQStatus->setText("<font style=\"color: red;\"><b>ACQ Off</b></font>");
 
@@ -773,7 +798,12 @@ void MainWindow::StopACQ(){
 
   // ============= elog. here, not at the "Run stopped" message above, so that
   //                <TotalFileSize>, <NumberOfFile> and <Bd:FileSize> are final.
-  if( chkSaveRun->isChecked() ) AppendElog(BuildElogMsg(ElogSection::StopRun), chromeWindowID);
+  if( chkSaveRun->isChecked() ){
+    /// The run record is closed with the same final information the elog gets, and by the same
+    /// token: nothing may be appended between the two files' rows and this point.
+    CloseRunTimeStampRow(drainWarning);
+    AppendElog(BuildElogMsg(ElogSection::StopRun), chromeWindowID);
+  }
 
   if( chkSaveRun->isChecked() ){
     LogMsg("Run " + programPath + "/scripts/endRunScript.sh" );
@@ -3344,6 +3374,10 @@ QString MainWindow::BuildElogMsg(ElogSection sec, QString * subject, QString * c
   elogTemplate->SetVar("StartComment"      , startComment);
   elogTemplate->SetVar("StopComment"       , stopComment);
   elogTemplate->SetVar("RunComment"        , isStartRun ? startComment : stopComment);
+  /// The same text stopComment already carries, offered on a line of its own for templates that
+  /// want to see it without parsing the comment. Never on a start-run entry: a board that has not
+  /// run yet cannot have failed to drain, and the previous run's warning must not be blamed on it.
+  elogTemplate->SetVar("DrainWarning"      , isStartRun ? QString() : drainWarning);
   elogTemplate->SetVar("FilePath"          , runFolderPath);
   elogTemplate->SetVar("NumberOfFile"      , totalNumberOfFile);
   elogTemplate->SetVar("TotalFileSize"     , FormatFileSize(totalFileSize));
@@ -3447,10 +3481,14 @@ void MainWindow::WriteRunTimeStampDat(bool isStartRun, QString timeStr){
     if( isStartRun ){
       file.write(("Start Run | " + QString::number(runID) + " | " + timeStr + " | " + startComment + "\n").toStdString().c_str());
     }else{
-      file.write((" Stop Run | " + QString::number(runID) + " | " + timeStr + " | " + stopComment + "\n").toStdString().c_str());
+      /// No newline: CloseRunTimeStampRow() terminates this row with the run's outcome, which is
+      /// the master-side layout (d1236b7) the files are shared with.
+      file.write((" Stop Run | " + QString::number(runID) + " | " + timeStr + " | " + stopComment).toStdString().c_str());
     }
-    
+
     file.close();
+  }else{
+    LogMsg("<font style=\"color: red;\"><b>Cannot write the run record " + file.fileName() + " : " + file.errorString() + "</b></font>");
   }
 
 
@@ -3463,10 +3501,40 @@ void MainWindow::WriteRunTimeStampDat(bool isStartRun, QString timeStr){
     if( isStartRun){
       out << QString::number(runID) + "," + timeStr + "," + startComment;
     }else{
-      out << "," + timeStr + "," + stopComment + "\n";
+      out << "," + timeStr + "," + stopComment;   // newline comes from CloseRunTimeStampRow()
     }
 
     fileCSV.close();
+  }else{
+    LogMsg("<font style=\"color: red;\"><b>Cannot write the run record " + fileCSV.fileName() + " : " + file.errorString() + "</b></font>");
+  }
+
+}
+
+/// Ends the stop-run row begun by WriteRunTimeStampDat(): the .dat gets " | note" (or nothing on a
+/// healthy run), the csv gets note as its own trailing FIELD, which is the whole reason the row is
+/// written in two steps -- an operator sorts that column to find the runs to distrust.
+void MainWindow::CloseRunTimeStampRow(const QString & note){
+
+  QString pcName = qEnvironmentVariable("PCName");
+  QString data_raw_str = "/data_raw";
+  if( pcName == "solaris-daq" ) data_raw_str = "";
+
+  QFile file(masterExpDataPath + "/" + expName + data_raw_str + "/RunTimeStamp.dat");
+  if( file.open(QIODevice::Text | QIODevice::WriteOnly | QIODevice::Append) ){
+    file.write((note.isEmpty() ? QString("\n") : " | " + note + "\n").toStdString().c_str());
+    file.close();
+  }else{
+    LogMsg("<font style=\"color: red;\"><b>Cannot finish the run record " + file.fileName() + " : " + file.errorString() + "</b></font>");
+  }
+
+  QFile fileCSV(masterExpDataPath + "/" + expName + data_raw_str + "/RunTimeStamp.csv");
+  if( fileCSV.open(QIODevice::Text | QIODevice::WriteOnly | QIODevice::Append) ){
+    QTextStream out(&fileCSV);
+    out << "," + note + "\n";
+    fileCSV.close();
+  }else{
+    LogMsg("<font style=\"color: red;\"><b>Cannot finish the run record " + fileCSV.fileName() + " : " + file.errorString() + "</b></font>");
   }
 
 }

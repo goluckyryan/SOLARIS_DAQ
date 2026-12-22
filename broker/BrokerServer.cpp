@@ -236,9 +236,7 @@ void BrokerServer::SendReply(const std::vector<uint8_t>& buf) {
 }
 
 void BrokerServer::SendOK() {
-  std::vector<uint8_t> buf;
-  PackHeader(buf, RSP_OK);
-  SendReply(buf);
+  SendReply(PackOK());
 }
 
 void BrokerServer::SendError(const std::string& msg) {
@@ -534,6 +532,12 @@ void BrokerServer::HandleStopACQ(const uint8_t* data, size_t len) {
     endIdx = idx + 1;
   }
 
+  /// Boards whose read thread was still draining at the cap, by serial number. Reported back to
+  /// the client below: this daemon owns the run's out files, so only it knows whose tail is in
+  /// question, and a client that cannot ask has no way to annotate the run record (elog,
+  /// RunTimeStamp) with what it did not witness.
+  std::string lateDrain;
+
   for (int i = startIdx; i < endIdx; i++) {
     if (!digi[i] || !digi[i]->IsConnected()) continue;
 
@@ -550,11 +554,14 @@ void BrokerServer::HandleStopACQ(const uint8_t* data, size_t len) {
     /// the deadline we WARN and then keep waiting -- which is also what master's fix actually
     /// does, since its second wait() after the timeout is unbounded.
     if (readThread[i].joinable()) {
-      if( !WaitForReadThreadDone(readThreadDone[i], 10000) ){
-        printf("WARNING: Digi-%d either not responsive or not drained after 10 sec; still waiting.\n",
-               digi[i]->GetSerialNumber());
+      if( !WaitForReadThreadDone(readThreadDone[i], DrainTimeoutMs) ){
+        printf("WARNING: Digi-%d either not responsive or not drained after %d sec; still waiting.\n",
+               digi[i]->GetSerialNumber(), DrainTimeoutMs / 1000);
         PublishLog("<font style=\"color: red;\"><b>Digi-" + std::to_string(digi[i]->GetSerialNumber()) +
-                   " either not responsive or not drained after 10 sec.</b></font>");
+                   " either not responsive or not drained after " + std::to_string(DrainTimeoutMs / 1000) +
+                   " sec.</b></font>");
+        if (lateDrain.empty()) lateDrain = std::to_string(digi[i]->GetSerialNumber());
+        else lateDrain += "/" + std::to_string(digi[i]->GetSerialNumber());
       }
       readThread[i].join();
     }
@@ -569,7 +576,8 @@ void BrokerServer::HandleStopACQ(const uint8_t* data, size_t len) {
 
   PublishStatusChange(EVT_ACQ_STOPPED, idx);
   PublishLog("ACQ stopped");
-  SendOK();
+  /// RSP_OK, plus the late boards when there were any. See PackOK() for why a note and not a type.
+  SendReply(PackOK(lateDrain));
 }
 
 void BrokerServer::HandleSetDataFormat(const uint8_t* data, size_t len) {

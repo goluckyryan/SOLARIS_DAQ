@@ -6,6 +6,17 @@
 #include <string>
 #include <vector>
 
+#include "macro.h"   // DrainTimeoutMs, for StopReplyTimeoutMs below
+
+//=== How long a client may sit waiting for a STOP reply.
+/// The stop handler waits for every board's read thread to drain, capped at DrainTimeoutMs, so the
+/// answer to a slow stop is legitimately LATE rather than lost: the ordinary socket timeout is
+/// shorter than that, and a REQ reply nobody received is worse than a timeout -- the request stays
+/// unsettled and the next command is answered with this stale reply, putting every later command
+/// one answer off. Named against the cap so a test can assert the relationship instead of hoping
+/// two literals stay tuned together (tests/check_drain_provenance.cpp).
+#define StopReplyTimeoutMs (DrainTimeoutMs + 5000)
+
 //=== Default ZMQ endpoints
 constexpr const char* DEFAULT_CMD_ENDPOINT_SERVER = "tcp://*:5555";
 constexpr const char* DEFAULT_PUB_ENDPOINT_SERVER = "tcp://*:5556";
@@ -181,6 +192,30 @@ inline uint8_t UnpackHeader(const uint8_t* p, size_t& off) {
   uint8_t msgType = UnpackU8(p, off);
   UnpackU8(p, off); // skip flags
   return msgType;
+}
+
+//^=================================
+/// RSP_OK with an optional note on the end: the reply to a command that succeeded but has something
+/// to report. Only REQ_STOP_ACQ uses it today -- its note names the boards that were still draining
+/// when the daemon's cap ran out, which the client cannot observe but the run record has to carry.
+///
+/// An optional tail rather than a new message type, deliberately: an older client reads the header
+/// and is happy, an older daemon sends no tail and is read as "nothing to report", which for it is
+/// the truth (it never force-reports a late drain). A new RSP_* type would turn either mismatch into
+/// "unexpected response type" -- and this protocol has no version field to negotiate one with.
+inline std::vector<uint8_t> PackOK(const std::string& note = "") {
+  std::vector<uint8_t> buf;
+  PackHeader(buf, RSP_OK);
+  if (!note.empty()) PackString(buf, note);
+  return buf;
+}
+
+/// The note PackOK() appended. Empty for a bare RSP_OK, which is both the healthy answer and the
+/// answer from a daemon that predates the note.
+inline std::string UnpackOKNote(const std::vector<uint8_t>& rsp) {
+  size_t off = 2;                     // past the two bytes PackHeader() wrote
+  if (rsp.size() <= off) return "";
+  return UnpackString(rsp.data(), off);
 }
 
 #endif // BROKER_PROTOCOL_H

@@ -50,7 +50,11 @@ public:
 
   //=== ACQ control ===
   void StartACQ(int digi, int dataFormat, bool saveData, const std::string& fileNameBase = "");
-  void StopACQ(int digi);
+  /// Stops one board and waits for its read thread, capped at DrainTimeoutMs (macro.h). False =
+  /// the thread was still draining at the cap, and *drainMissedSN then names the board(s): one
+  /// serial number standalone, in broker mode whatever the daemon reported, "/"-joined. Callers
+  /// must not treat a false as cosmetic -- it says the run's files cannot be verified complete.
+  bool StopACQ(int digi, std::string * drainMissedSN = nullptr);
   bool IsACQOn(int digi) const;
 
   //=== File I/O ===

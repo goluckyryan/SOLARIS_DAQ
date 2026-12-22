@@ -342,11 +342,11 @@ void DigiManager::StartACQ(int d, int dataFormat, bool saveData, const std::stri
   }
 }
 
-void DigiManager::StopACQ(int d) {
-  if (d < 0 || d >= nDigi) return;
+bool DigiManager::StopACQ(int d, std::string * drainMissedSN) {
+  if (d < 0 || d >= nDigi) return true;   // nothing was running to drain
 
   if (mode == Mode::Standalone) {
-    if (!digi[d] || digi[d]->IsDummy()) return;
+    if (!digi[d] || digi[d]->IsDummy()) return true;
 
     /// Ask the loop to exit FIRST. ReadDataLoop() holds digiMutex[d] while blocked in
     /// CAEN_FELib_ReadData(), so setting the flag after StopACQ() made the exit depend on an
@@ -359,28 +359,38 @@ void DigiManager::StopACQ(int d) {
 
     // Wait for read thread, bounded -- see WaitForReadThreadDone in macro.h for why this is a
     /// warning cap and not a hard cap, and why detach() is not an option here.
+    bool drained = true;
     if (readThread[d].joinable()) {
-      if( !WaitForReadThreadDone(readThreadDone[d], 10000) ){
+      if( !WaitForReadThreadDone(readThreadDone[d], DrainTimeoutMs) ){
         /// Wording differs from master's "force stop" deliberately: master's next act is Stop() plus
         /// an unbounded wait(). Here the stop flag was already set above, so there is nothing left
         /// to force -- we warn and then keep waiting for the drain.
         if (onLogMessage) {
           onLogMessage("Digi-" + std::to_string(digi[d]->GetSerialNumber())
                        + " <font style=\"color: red;\"><b>not responsive or not drained after "
-                         "10 sec; still waiting for the read thread.</b></font>");
+                         + std::to_string(DrainTimeoutMs / 1000) + " sec; still waiting for the read thread.</b></font>");
         }
+        drained = false;
+        if (drainMissedSN) *drainMissedSN = std::to_string(digi[d]->GetSerialNumber());
       }
       readThread[d].join();
     }
 
     digi[d]->CloseOutFile();
+    return drained;
 
   } else {
-    if (!client || !client->IsConnected()) return;
-    client->StopACQ(d);
+    if (!client || !client->IsConnected()) return true;
+    /// The daemon waited for the drain on our behalf and says who did not make its cap.
+    const std::string late = client->StopACQ(d);
+    if (!late.empty()){
+      if (drainMissedSN) *drainMissedSN = late;
+      return false;
+    }
     // Immediately update cached ACQ state (don't wait for next scalar broadcast)
     std::lock_guard<std::mutex> lock(client->scalarMutex);
     client->scalarData[d].acqOn = false;
+    return true;
   }
 }
 

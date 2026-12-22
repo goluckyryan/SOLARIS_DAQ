@@ -40,6 +40,13 @@
 #define SingleHistogramFillingTime 50  // ms between histogram fill refresh
 #define MinFreeSpaceGB 10.0            // a saving run does not start with less free space on the raw-data disk
 
+/// How long a stop is allowed to wait for one board's read thread to finish draining, per board.
+/// Used by BOTH loops that wait (core/DigiManager.cpp standalone, broker/BrokerServer.cpp daemon)
+/// and by the client socket that waits for the daemon's answer (broker/BrokerClient.cpp), which
+/// must be longer than the cap or it gives up on a reply that is still legitimately coming.
+/// Past it the stop reports the board as not drained: see MainWindow::StopACQ's drainWarning.
+#define DrainTimeoutMs 10000
+
 #include <string>
 #include <atomic>
 #include <chrono>
@@ -86,10 +93,17 @@
 /// its second wait() after the timeout is unbounded.
 ///
 /// Returns true if the thread finished within the deadline. The caller logs, because the two
-/// callers report through different channels (onLogMessage vs PublishLog).
+/// callers report through different channels (onLogMessage vs PublishLog) -- and a false must not
+/// stop at the log: a board still draining when the cap runs out leaves files that cannot be
+/// verified as complete, so the caller also has to carry it into the run record. That is master's
+/// point in 9cbd0ae (its "INCOMPLETE DATA" note), and the half this branch had not finished.
 ///
 /// Lives in macro.h because both callers include it and neither can see the other's class.
-inline bool WaitForReadThreadDone(const std::atomic<bool> & done, int timeoutMs = 10000){
+///
+/// The deadline is the named constant below, not a number at the call site: the client that waits
+/// for the daemon's answer has to cover this same cap, and two literals would drift apart the
+/// moment one of them is tuned.
+inline bool WaitForReadThreadDone(const std::atomic<bool> & done, int timeoutMs = DrainTimeoutMs){
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
   while( !done.load(std::memory_order_acquire) ){
     if( std::chrono::steady_clock::now() >= deadline ) return false;
