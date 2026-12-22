@@ -41,6 +41,19 @@ void Digitizer2Gen::Initialization(){
   nChannels = 0;
   tick2ns = 0;
   CupVer = 0;
+  /// FPGAVer was the only scalar this function missed. It is assigned in exactly one place --
+  /// OpenDigitizer's `FPGAVer = atoi(ReadValue(FPGA_firmwareVersion))` -- so on any path that does
+  /// not read a live board it is never written at all, and Initialization() IS the constructor
+  /// body, so nothing else zeroes it. SetDummy() does not set it, and OpenDigitizer's FAILURE path
+  /// calls SetDummy() after that read was skipped. Measured: two dummies in one process came up as
+  /// FPGAVer 0 and 24368 (0x5F30 = the ASCII bytes "_0", leftover heap), and because
+  /// CheckDigitizersCanCopy() compares GetFPGAVersion(), the second board looked like a DIFFERENT
+  /// firmware revision -- "Copy Board Settings" stayed greyed out depending on what the allocator
+  /// handed back. The same uninitialised value reaches the run record as <Bd:FPGAVer>
+  /// (GUI/mainwindow.cpp:3376) and every remote client as the packed board info
+  /// (broker/BrokerServer.cpp:332). PRESENT ON BOTH BRANCHES: master's Initialization() omits it
+  /// identically, and so does the merge-base -- this is a find, not a port. update_from_master.md §4l.
+  FPGAVer = 0;
 
   outFileIndex = 0;
   FinishedOutFilesSize = 0;
