@@ -2111,28 +2111,106 @@ void DigiSettingsPanel::UpdateStatus(){
 
 }
 
+/// The settings a user may change while a DAQ run is acquiring. Kept deliberately short: the board
+/// accepts many more (measured on a VX2745 in master's 3168f7c: trigger sources, coincidence,
+/// channel enable, pre-trigger, DC offset, VGA, veto/sync, test pulse), but changing those mid-run
+/// alters which events are recorded, shifts the energy, breaks multi-board sync, or -- for
+/// Pre-trigger and re-enabling a channel -- restarts that channel's timestamp. They also make the
+/// settings file saved at run start wrong for the data. So this list is NOT "what the board takes":
+/// it is what may be taken without silently changing the run, and the board's own setinrun flag
+/// gates every one of them again. The scope has its own, wider list (Scope::ScopeControlOnOff).
+///
+/// 70ad421 measured On/Off, DC offset and Threshold as writable mid-run and this branch let them
+/// through by skipping the first three pages of the Input tab here. Only Threshold survives here:
+/// the other two are exactly the "silently changes what the run records" case above, and a run that
+/// starts with ch3 off and ends with ch3 on is not one run.
+static bool IsRunEditable(const Reg & para){
+  static const QSet<QString> names = {
+    "TriggerThr",
+    "WaveAnalogProbe0", "WaveAnalogProbe1",
+    "WaveDigitalProbe0", "WaveDigitalProbe1", "WaveDigitalProbe2", "WaveDigitalProbe3",
+    "DACoutMode", "DACoutStaticLevel", "DACoutChSelect",
+  };
+  return names.contains(QString::fromStdString(para.GetPara()));
+}
+
+/// A widget that takes user input. The internals of a compound widget (a spin box's line edit)
+/// are skipped by the caller, so they follow their owner.
+static bool IsInputWidget(const QWidget * w){
+  return qobject_cast<const QAbstractSpinBox*>(w) || qobject_cast<const QComboBox*>(w)
+      || qobject_cast<const QAbstractButton*>(w)  || qobject_cast<const QLineEdit*>(w);
+}
+
+bool DigiSettingsPanel::EditableNow(int id, QWidget * w) const {
+  if( !digiManager->IsACQOn(id) ) return true;   // not acquiring: everything it owns is editable
+  auto it = ctrlReg.constFind(w);
+  if( it == ctrlReg.constEnd() ) return false;   // not tied to one parameter: locked in a run
+  if( !IsRunEditable(it.value()) ) return false;
+  /// The second gate is the board's own setinrun flag -- but only where such a flag exists. In
+  /// standalone the object IS the board's table, filled by ReadSetInRunFlags() at open. In broker
+  /// mode this process holds a dummy, and a dummy never ran that read: every flag in it is the
+  /// default false, which would lock even the Threshold the daemon is perfectly willing to take.
+  /// So a dummy answers from the list alone and lets the write go over RPC, where the daemon's own
+  /// Digitizer2Gen::CanWriteNow refuses it for real and the refusal comes back with a reason
+  /// (ReportWriteFail then puts the box back). Same rule as CanWriteNow, which is why a dummy
+  /// returns true there too. master:3168f7c.
+  if( digiManager->IsDummy(id) ) return true;
+  Digitizer2Gen * dg = digiManager->GetDigitizer(id);
+  return dg && dg->IsSetInRun(it.value());
+}
+
+/// For a container that mixes run-editable and locked parameters (Threshold sits next to
+/// Polarity): keep the container enabled -- a disabled parent forces every child off -- and set
+/// each input widget in it on its own.
+void DigiSettingsPanel::LockChildren(int id, QWidget * container){
+  container->setEnabled(true);
+  const auto children = container->findChildren<QWidget*>();
+  for( QWidget * w : children ){
+    if( !IsInputWidget(w) ) continue;
+    bool inner = false;
+    for( QWidget * p = w->parentWidget(); p && p != container; p = p->parentWidget() ){
+      if( IsInputWidget(p) ){ inner = true; break; }
+    }
+    if( !inner ) w->setEnabled(EditableNow(id, w));
+  }
+}
+
 void DigiSettingsPanel::EnableControl(){
 
-  UpdatePanelFromMemory(true); // only update status, not all values (avoids slow broker reads)
+  /// icBox1/icBox2 are the ONE Inquiry/Copy tab, shared by every board, so they have to follow
+  /// every board: copying settings while any board is acquiring is what is being blocked. The loop
+  /// below used to set them from each board's own state, so the LAST board decided -- 32575
+  /// acquiring next to an idle board left the copy tab open. master:3168f7c.
+  bool anyAcqOn = false;
 
   for( int id = 0; id < nDigi; id ++){
-    bool enable = !digiManager->IsACQOn(id);
+    const bool enable = !digiManager->IsACQOn(id);
+    if( !enable ) anyAcqOn = true;
 
-    //digiBox[id]->setEnabled(enable);
-    //if( digiManager->GetFPGAType(id) == "DPP_PHA") VGABox[id]->setEnabled(enable);
-    //if( ckbGlbTrgSource[id][3]->isChecked() ) testPulseBox[id]->setEnabled(enable);
+    //--- containers that hold run-editable parameters: per widget
+    LockChildren(id, bdCfg[id]);   // clock out and DAC-out sit with the start sources
+    LockChildren(id, box1[id]);    // Threshold sits next to Polarity
+    LockChildren(id, box4[id]);    // probes
 
-    bdCfg[id]->setEnabled(enable);
-    // bdTestPulse[id]->setEnabled(enable);
-    bdVGA[id]->setEnabled(enable);
+    //--- containers with nothing editable in a run: the whole container
+    bdTestPulse[id]->setEnabled(enable);
+    bdVGA[id]->setEnabled(enable && digiManager->GetModelName(id) == "VX2745");
     bdLVDS[id]->setEnabled(enable);
     bdITL[id]->setEnabled(enable);
-
-    box1[id]->setEnabled(enable);
+    Digitizer2Gen * dg = digiManager->GetDigitizer(id);
+    if( digiManager->GetModelName(id) != "VX2730" && dg )
+      bdGroup[id]->setEnabled(enable && dg->GetCupVer() >= MIN_VERSION_GROUP);
     box3[id]->setEnabled(enable);
-    box4[id]->setEnabled(enable);
     box5[id]->setEnabled(enable);
     box6[id]->setEnabled(enable);
+    triggerMapTab[id]->setEnabled(enable);
+
+    //--- per-parameter tab pages: one parameter per page, so the page follows its parameter
+    for( QTabWidget * tab : {inputTab[id], trapTab[id], probeTab[id], otherTab[id]} ){
+      for( int i = 0; i < tab->count(); i++ ){
+        if( QWidget * page = tab->widget(i) ) page->setEnabled(EditableNow(id, page));
+      }
+    }
 
     bnReadSettngs[id]->setEnabled(enable);
     bnResetBd[id]->setEnabled(enable);
@@ -2144,30 +2222,17 @@ void DigiSettingsPanel::EnableControl(){
     bnDisarmACQ[id]->setEnabled(enable);
     bnSoftwareStart[id]->setEnabled(enable);
     bnSoftwareStop[id]->setEnabled(enable);
-    
-    if( digiManager->GetModelName(id) != "VX2745" ) bdVGA[id]->setEnabled(false);
-
-    QVector<QTabWidget*> tempArray = {inputTab[id], trapTab[id], probeTab[id], otherTab[id] };
-
-    for( int k = 0; k < tempArray.size(); k++){
-      for( int i = 0; i < tempArray[k]->count(); i++) {
-        if( k == 0 && (i == 0 || i == 1 || i == 2 ) ) continue;
-        QWidget* currentTab = tempArray[k]->widget(i);
-        if( currentTab ){
-          QList<QWidget*> childWidgets = currentTab->findChildren<QWidget*>();
-          for(int j=0; j<childWidgets.count(); j++) {
-              childWidgets[j]->setEnabled(enable);
-          }
-        }
-      }
-    }
-    
-    //triggerMapTab[ID]->setEnabled(enable);
-
-    icBox1->setEnabled(enable);
-    icBox2->setEnabled(enable);
   }
 
+  icBox1->setEnabled(!anyAcqOn);
+  icBox2->setEnabled(!anyAcqOn);
+
+  /// Last, not first: it re-applies the widget states that depend on a value (the DAC-out level and
+  /// channel boxes follow DAC-out mode), which the loop above would otherwise overwrite. The old
+  /// version refreshed only the status LEDs, on a whole-panel read being slow over RPC; every read
+  /// in here comes from the cache (UpdatePanelFromMemory() has no DigiManager::ReadValue call left),
+  /// so the full refresh is what master does and it costs no round trips here either.
+  UpdatePanelFromMemory();
 }
 
 void DigiSettingsPanel::SaveSettings(){
@@ -2636,6 +2701,7 @@ void DigiSettingsPanel::SetupComboBox(RComboBox *&cbb, const Reg & para, int ch_
     col += labelSpan;
   }
   cbb = new RComboBox(this);
+  ctrlReg.insert(cbb, para);   // what EnableControl() locks this box by (master:3168f7c)
   layout->addWidget(cbb, row, col, srow, scol);
   for( int i = 0 ; i < (int) para.GetAnswers().size(); i++){
     cbb->addItem(QString::fromStdString((para.GetAnswers())[i].second), QString::fromStdString((para.GetAnswers())[i].first));
@@ -2679,6 +2745,7 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg & para, int ch_in
     col += labelSpan;
   }
   spb = new RSpinBox(this);
+  ctrlReg.insert(spb, para);   // what EnableControl() locks this box by (master:3168f7c)
   /// A FLOAT parameter shows as many decimals as its step (Fine Gain 0.001, VGA 0.5 dB). Before
   /// the range: QDoubleSpinBox rounds min/max to the current decimals.
   if( para.GetAnswerType() == ANSTYPE::FLOAT && para.GetAnswers().size() >= 3 ){
@@ -2834,6 +2901,7 @@ void DigiSettingsPanel::SyncSpinBox(RSpinBox *(&spb)[][MaxNumberOfChannel+1], in
 
 void DigiSettingsPanel::SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1], const Reg & para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel){
   QWidget * tabPage = new QWidget(this); tabWidget->addTab(tabPage, text);
+  ctrlReg.insert(tabPage, para); // one parameter per page: EnableControl locks the whole page (master:3168f7c)
   QGridLayout * allLayout = new QGridLayout(tabPage); 
   //allLayout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
   allLayout->setAlignment(Qt::AlignTop);
@@ -2846,6 +2914,7 @@ void DigiSettingsPanel::SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1]
 
 void DigiSettingsPanel::SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel + 1], const Reg & para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel, int nCol){
   QWidget * tabPage = new QWidget(this); tabWidget->addTab(tabPage, text);
+  ctrlReg.insert(tabPage, para); // one parameter per page: EnableControl locks the whole page (master:3168f7c)
   QGridLayout * allLayout = new QGridLayout(tabPage); 
   //allLayout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
   allLayout->setAlignment(Qt::AlignTop);

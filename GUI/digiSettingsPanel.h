@@ -17,6 +17,7 @@
 #include <QPushButton>
 #include <QFrame>
 #include <QSignalMapper>
+#include <QHash>
 
 #include "ClassDigitizer2Gen.h"
 #include "DigiManager.h"
@@ -92,6 +93,16 @@ private:
 
   bool enableSignalSlot;
 
+  /// ---------------------------------------------------- which parameter a widget belongs to (master:3168f7c)
+  /// Every widget the Setup* helpers build -- and every single-parameter tab page the tab helpers
+  /// build -- records the Reg it edits. EnableControl() then locks each widget by that parameter's
+  /// OWN board attribute (the setinrun flag, read at open) instead of by a hardcoded list of
+  /// container names, which is what the previous version was: a list that drifted from what the
+  /// board actually accepts mid-run, locking boxes the board would take and leaving editable ones
+  /// it would refuse. Insert by POINTER; widgets live as long as the panel.
+  QHash<QWidget *, Reg> ctrlReg;
+  bool EditableNow(int id, QWidget * w) const;
+  void LockChildren(int id, QWidget * container);
   /// A failed write leaves the board unchanged, so the widget must not keep showing what was typed:
   /// refill every widget from the cache (which holds what the board reported), then mark this one
   /// red (the change log has already said why). w may be null for a widget whose state IS its
