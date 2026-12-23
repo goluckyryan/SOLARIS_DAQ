@@ -6,6 +6,7 @@
 #include <QStyledItemDelegate>
 #include <QToolTip>
 #include <QPoint>
+#include <QSet>
 
 std::vector<std::pair<std::string, Reg>> infoIndex = {{"Serial Num : ",            PHA::DIG::SerialNumber},
                                                       {"IP : ",                    PHA::DIG::IPAddress},
@@ -56,6 +57,23 @@ QStringList ACQToolTip = {"Armed",
 /// Only call it when the style actually changes.  master:15da3a2.
 static inline void SetStyleIfChanged(QWidget * w, const QString & style){
   if( w->styleSheet() != style ) w->setStyleSheet(style);
+}
+
+/// The style ReportWriteFail marks a refused widget with, and the one way to ask a widget "are you
+/// carrying a refused write?". Anything that paints a widget for a DIFFERENT reason has to ask
+/// first, because Qt fires connected slots in order: the Setup* write handler runs before them, so
+/// a later slot that sets a colour erases the mark the handler just put on. master:7141f50.
+static const char * const WRITE_FAIL_STYLE = "color:red;";
+static inline bool HasWriteFailMark(const QWidget * w){ return w->styleSheet() == WRITE_FAIL_STYLE; }
+
+/// The orange hint on an "inverted" choice -- On/Off = Disabled, Polarity = negative, a low-freq
+/// filter on. Connected to the same currentIndexChanged as the write handler, so on a refused write
+/// it is reached AFTER ReportWriteFail has moved the box back to the board's value and marked it
+/// red; the box is showing the board's value, and red is the more urgent message. The mark lives
+/// until the next refresh, which clears it (FillComboBoxValueFromMemory).
+static inline void SetWarnColor(RComboBox * cbb, int index){
+  if( HasWriteFailMark(cbb) ) return;
+  SetStyleIfChanged(cbb, index == 1 ? "color : orange;" : "");
 }
 
 QStringList chToolTip = { "Channel signal delay initialization status (1 = initial delay done)",
@@ -305,24 +323,10 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           
         int rowId = 0;
         //-------------------------------------
-        SetupComboBox(cbbClockSource[iDigi], PHA::DIG::ClockSource, -1, false, "Clock Source :", boardLayout, rowId, 0);
+        SetupComboBox(cbbClockSource[iDigi], PHA::DIG::ClockSource, -1, false, "Clock Source :", boardLayout, rowId, 0, 1, 2);
 
-        QLabel * lbEnClockFP = new QLabel("Enable Clock Out Font Panel :", digiTab[iDigi]);
-        lbEnClockFP->setAlignment(Qt::AlignRight | Qt::AlignCenter);
-        boardLayout->addWidget(lbEnClockFP, rowId, 2, 1, 3);
-
-        cbbEnClockFrontPanel[iDigi] = new RComboBox(digiTab[iDigi]);
-        boardLayout->addWidget(cbbEnClockFrontPanel[iDigi], rowId, 5);
-        SetupShortComboBox(cbbEnClockFrontPanel[iDigi], PHA::DIG::EnableClockOutFrontPanel);
-        connect(cbbEnClockFrontPanel[iDigi], &RComboBox::currentIndexChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          //printf("%s %d  %s \n", para.GetPara().c_str(), ch_index, cbb->currentData().toString().toStdString().c_str());
-          if( digiManager->WriteValue(ID, PHA::DIG::EnableClockOutFrontPanel, cbbEnClockFrontPanel[ID]->currentData().toString().toStdString())){
-            cbbEnClockFrontPanel[ID]->setStyleSheet("");
-          }else{
-            cbbEnClockFrontPanel[ID]->setStyleSheet("color:red;");
-          }
-        });
+        /// Right half of the row: the label spans columns 2-4, the widget sits in 5.
+        SetupComboBox(cbbEnClockFrontPanel[iDigi], PHA::DIG::EnableClockOutFrontPanel, -1, false, "Enable Clock Out Font Panel :", boardLayout, rowId, 2, 1, 1, 3);
 
 
         //-------------------------------------
@@ -359,62 +363,19 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         SetupComboBox(cbbGPIO[iDigi], PHA::DIG::GPIOMode, -1, false, "GPIO Mode :", boardLayout, rowId, 0, 1, 2);
 
         //-------------------------------------
-        QLabel * lbAutoDisarmAcq = new QLabel("Auto disarm ACQ :", digiTab[iDigi]);
-        lbAutoDisarmAcq->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbAutoDisarmAcq, rowId, 4, 1, 2);
-
-        cbbAutoDisarmAcq[iDigi] = new RComboBox(digiTab[iDigi]);
-        boardLayout->addWidget(cbbAutoDisarmAcq[iDigi], rowId, 6);
-        SetupShortComboBox(cbbAutoDisarmAcq[iDigi], PHA::DIG::EnableAutoDisarmACQ);
-        connect(cbbAutoDisarmAcq[iDigi], &RComboBox::currentIndexChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          //printf("%s %d  %s \n", para.GetPara().c_str(), ch_index, cbb->currentData().toString().toStdString().c_str());
-          if( digiManager->WriteValue(ID, PHA::DIG::EnableAutoDisarmACQ, cbbAutoDisarmAcq[ID]->currentData().toString().toStdString())){
-            cbbAutoDisarmAcq[ID]->setStyleSheet("");
-          }else{
-            cbbAutoDisarmAcq[ID]->setStyleSheet("color:red;");
-          }
-        });
+        SetupComboBox(cbbAutoDisarmAcq[iDigi], PHA::DIG::EnableAutoDisarmACQ, -1, false, "Auto disarm ACQ :", boardLayout, rowId, 4, 1, 1, 2);
 
         //-------------------------------------
         rowId ++;
         SetupComboBox(cbbBusyIn[iDigi], PHA::DIG::BusyInSource, -1, false, "Busy In Source :", boardLayout, rowId, 0, 1, 2);
 
-        QLabel * lbStatEvents = new QLabel("Stat. Event :", digiTab[iDigi]);
-        lbStatEvents->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbStatEvents, rowId, 4, 1, 2);
-
-        cbbStatEvents[iDigi] = new RComboBox(digiTab[iDigi]);
-        boardLayout->addWidget(cbbStatEvents[iDigi], rowId, 6);
-        SetupShortComboBox(cbbStatEvents[iDigi], PHA::DIG::EnableStatisticEvents);
-        connect(cbbStatEvents[iDigi], &RComboBox::currentIndexChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          if( digiManager->WriteValue(ID, PHA::DIG::EnableStatisticEvents, cbbStatEvents[ID]->currentData().toString().toStdString()) ){
-            cbbStatEvents[ID]->setStyleSheet("");
-          }else{
-            cbbStatEvents[ID]->setStyleSheet("color:red");
-          }
-        });
+        SetupComboBox(cbbStatEvents[iDigi], PHA::DIG::EnableStatisticEvents, -1, false, "Stat. Event :", boardLayout, rowId, 4, 1, 1, 2);
 
         //-------------------------------------
         rowId ++;
         SetupComboBox(cbbSyncOut[iDigi], PHA::DIG::SyncOutMode, -1, false, "Sync Out mode :", boardLayout, rowId, 0, 1, 2);
 
-        QLabel * lbDataReduction = new QLabel("Data Reduction :", digiTab[iDigi]);
-        lbDataReduction->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbDataReduction, rowId, 4, 1, 2);
-
-        cbbDataReduction[iDigi] = new RComboBox(digiTab[iDigi]);
-        boardLayout->addWidget(cbbDataReduction[iDigi], rowId, 6);
-        SetupShortComboBox(cbbDataReduction[iDigi], PHA::DIG::EnableDataReduction);
-        connect(cbbDataReduction[iDigi], &RComboBox::currentIndexChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          if( digiManager->WriteValue(ID, PHA::DIG::EnableDataReduction, cbbDataReduction[ID]->currentData().toString().toStdString()) ){
-            cbbDataReduction[ID]->setStyleSheet("");
-          }else{
-            cbbDataReduction[ID]->setStyleSheet("color:red");
-          }
-        });
+        SetupComboBox(cbbDataReduction[iDigi], PHA::DIG::EnableDataReduction, -1, false, "Data Reduction :", boardLayout, rowId, 4, 1, 1, 2);
 
 
         //-------------------------------------
@@ -426,41 +387,11 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         rowId ++;
         SetupComboBox(cbbBoardVetoSource[iDigi], PHA::DIG::BoardVetoSource, -1, false, "Board Veto Source :", boardLayout, rowId, 0, 1, 2);
 
-        QLabel * lbBdVetoWidth = new QLabel("Board Veto Width [ns] :", digiTab[iDigi]);
-        lbBdVetoWidth->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbBdVetoWidth, rowId, 3, 1, 2);
+        SetupSpinBox(dsbBdVetoWidth[iDigi], PHA::DIG::BoardVetoWidth, -1, false, "Board Veto Width [ns] :", boardLayout, rowId, 3, 1, 1, 2);
+        dsbBdVetoWidth[iDigi]->setSingleStep(20);   // wheel step only; values are not snapped to it
 
-        dsbBdVetoWidth[iDigi] = new RSpinBox(digiTab[iDigi], 0); // may be QDoubleSpinBox
-        dsbBdVetoWidth[iDigi]->setMinimum(0);
-        dsbBdVetoWidth[iDigi]->setMaximum(34359738360);
-        dsbBdVetoWidth[iDigi]->setSingleStep(20);
-        dsbBdVetoWidth[iDigi]->SetToolTip();
-        boardLayout->addWidget(dsbBdVetoWidth[iDigi], rowId, 5);
-        connect(dsbBdVetoWidth[iDigi], &RSpinBox::valueChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          dsbBdVetoWidth[ID]->setStyleSheet("color:blue;");
-        });
-        connect(dsbBdVetoWidth[iDigi], &RSpinBox::returnPressed, this, [=](){
-          if( !enableSignalSlot ) return;
-          //printf("%s %d  %d \n", para.GetPara().c_str(), ch_index, spb->value());
-          if( digiManager->WriteValue(ID, PHA::DIG::BoardVetoWidth, std::to_string(dsbBdVetoWidth[iDigi]->value()), -1) ){
-            dsbBdVetoWidth[ID]->setStyleSheet("");
-          }else{
-            dsbBdVetoWidth[ID]->setStyleSheet("color:red;");
-          }
-        });
-
-        cbbBdVetoPolarity[iDigi] = new RComboBox(digiTab[iDigi]);
-        boardLayout->addWidget(cbbBdVetoPolarity[iDigi], rowId, 6);
-        SetupShortComboBox(cbbBdVetoPolarity[iDigi], PHA::DIG::BoardVetoPolarity);
-        connect(cbbBdVetoPolarity[iDigi], &RComboBox::currentIndexChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          if( digiManager->WriteValue(ID, PHA::DIG::BoardVetoPolarity, cbbBdVetoPolarity[ID]->currentData().toString().toStdString()) ){
-            cbbBdVetoPolarity[ID]->setStyleSheet("");
-          }else{
-            cbbBdVetoPolarity[ID]->setStyleSheet("color:red");
-          }
-        });
+        /// No label of its own: it shares "Board Veto Width" with the box beside it.
+        SetupComboBox(cbbBdVetoPolarity[iDigi], PHA::DIG::BoardVetoPolarity, -1, false, "", boardLayout, rowId, 6);
 
         
         //-------------------------------------
@@ -468,65 +399,14 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         SetupComboBox(cbbIOLevel[iDigi], PHA::DIG::IO_Level, -1, false, "IO Level :", boardLayout, rowId, 0, 1, 2);
 
         //-------------------------------------
-        QLabel * lbClockOutDelay = new QLabel("Temp. Clock Out Delay [ps] :", digiTab[iDigi]);
-        lbClockOutDelay->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbClockOutDelay, rowId, 3, 1, 2);
-
-        dsbVolatileClockOutDelay[iDigi] = new RSpinBox(digiTab[iDigi], 3);
-        dsbVolatileClockOutDelay[iDigi]->setMinimum(-18888.888);
-        dsbVolatileClockOutDelay[iDigi]->setMaximum(18888.888);
-        dsbVolatileClockOutDelay[iDigi]->setSingleStep(74.074);
-        dsbVolatileClockOutDelay[iDigi]->setValue(0);
-        dsbVolatileClockOutDelay[iDigi]->SetToolTip();
-        boardLayout->addWidget(dsbVolatileClockOutDelay[iDigi], rowId, 5);
-        connect(dsbVolatileClockOutDelay[iDigi], &RSpinBox::valueChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          dsbVolatileClockOutDelay[ID]->setStyleSheet("color:blue;");
-        });
-        connect(dsbVolatileClockOutDelay[iDigi], &RSpinBox::returnPressed, this, [=](){
-          if( !enableSignalSlot ) return;
-          //printf("%s %d  %d \n", para.GetPara().c_str(), ch_index, spb->value());
-          double step = dsbVolatileClockOutDelay[ID]->singleStep();
-          double value = dsbVolatileClockOutDelay[ID]->value();
-          dsbVolatileClockOutDelay[ID]->setValue( (std::round(value/step) * step) );
-          if( digiManager->WriteValue(ID, PHA::DIG::VolatileClockOutDelay, std::to_string(dsbVolatileClockOutDelay[ID]->value()), -1) ){
-            dsbVolatileClockOutDelay[ID]->setStyleSheet("");
-          }else{
-            dsbVolatileClockOutDelay[ID]->setStyleSheet("color:red;");
-          }
-        });
+        /// snapToStep: the board takes multiples of 74.074 ps; snap what was typed before writing.
+        SetupSpinBox(dsbVolatileClockOutDelay[iDigi], PHA::DIG::VolatileClockOutDelay, -1, false, "Temp. Clock Out Delay [ps] :", boardLayout, rowId, 3, 1, 1, 2, true);
 
         //-------------------------------------
         rowId ++;
         SetupComboBox(cbDACoutMode[iDigi], PHA::DIG::DACoutMode, -1, false, "DAC out Mode :", boardLayout, rowId, 0, 1, 2);
 
-        QLabel * lbClockOutDelay2 = new QLabel("Perm. Clock Out Delay [ps] :", digiTab[iDigi]);
-        lbClockOutDelay2->setAlignment(Qt::AlignRight);
-        boardLayout->addWidget(lbClockOutDelay2, rowId, 3, 1, 2);
-
-        dsbClockOutDelay[iDigi] = new RSpinBox(digiTab[iDigi], 3);
-        dsbClockOutDelay[iDigi]->setMinimum(-18888.888);
-        dsbClockOutDelay[iDigi]->setMaximum(18888.888);
-        dsbClockOutDelay[iDigi]->setValue(0);
-        dsbClockOutDelay[iDigi]->setSingleStep(74.074);
-        dsbClockOutDelay[iDigi]->SetToolTip();
-        boardLayout->addWidget(dsbClockOutDelay[iDigi], rowId, 5);
-        connect(dsbClockOutDelay[iDigi], &RSpinBox::valueChanged, this, [=](){
-          if( !enableSignalSlot ) return;
-          dsbClockOutDelay[ID]->setStyleSheet("color:blue;");
-        });
-        connect(dsbClockOutDelay[iDigi], &RSpinBox::returnPressed, this, [=](){
-          if( !enableSignalSlot ) return;
-          //printf("%s %d  %d \n", para.GetPara().c_str(), ch_index, spb->value());
-          double step = dsbClockOutDelay[ID]->singleStep();
-          double value = dsbClockOutDelay[ID]->value();
-          dsbClockOutDelay[ID]->setValue( (std::round(value/step) * step) );
-          if( digiManager->WriteValue(ID, PHA::DIG::PermanentClockOutDelay, std::to_string(dsbClockOutDelay[ID]->value()), -1) ){
-            dsbClockOutDelay[ID]->setStyleSheet("");
-          }else{
-            dsbClockOutDelay[ID]->setStyleSheet("color:red;");
-          }
-        });
+        SetupSpinBox(dsbClockOutDelay[iDigi], PHA::DIG::PermanentClockOutDelay, -1, false, "Perm. Clock Out Delay [ps] :", boardLayout, rowId, 3, 1, 1, 2, true);
 
         //-------------------------------------
         rowId ++;
@@ -746,8 +626,15 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
 
             if( digiManager->WriteValue(ID, PHA::CH::ITLConnect, value, i) ){
             }else{
-              digiManager->ReadValue(ID, PHA::CH::ITLConnect, i);
-              chITLConnect[iDigi][i][0]->setStyleSheet("background-color : red;");
+              /// The click above already turned the button green and moved ITLConnectStatus. A
+              /// refused write left BOTH on screen: the button green for a connection the board
+              /// refused, and the bitmap -- which the NEXT click reads to decide its own state --
+              /// one bit off the board. The old line here re-read the board into the cache and
+              /// painted red over the green, and then the next click still started from the wrong
+              /// bitmap. ReportWriteFail refills both from the cache (UpdatePanelFromMemory owns
+              /// ITLConnectStatus now, see its itlConnect block), which is what the buttons' colour
+              /// is for. nullptr: the colour is not the message here, the state is. master:7141f50.
+              ReportWriteFail(nullptr);   // puts both buttons back to the board's state
             }
 
           });
@@ -774,8 +661,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
 
             if( digiManager->WriteValue(ID, PHA::CH::ITLConnect, value, i) ){
             }else{
-              digiManager->ReadValue(ID, PHA::CH::ITLConnect, i);
-              chITLConnect[iDigi][i][1]->setStyleSheet("background-color : red;");
+              ReportWriteFail(nullptr);   // puts both buttons back to the board's state, see ITL-A above
             }
           });
 
@@ -812,7 +698,9 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
             UpdatePanelFromMemory();
             UpdateOtherPanels();
           }else{
-            leLVDSIOReg[iDigi]->setStyleSheet("color:red;");
+            /// The box still held the hex string that was typed. UpdatePanelFromMemory refills it
+            /// from the cache -- the board's own readback of LVDSIOReg is what its LED status shows.
+            ReportWriteFail(leLVDSIOReg[iDigi]);
           }
         });
 
@@ -1116,7 +1004,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         leBdSettingsWrite->setText(QString::fromStdString(value));
         leBdSettingsWrite->setStyleSheet("");
 
-        Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
+        const Reg & para = IQBoardPara();
         ID = cbIQDigi->currentIndex();
         if( digiManager->WriteValue(ID, para, value) ){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
@@ -1141,7 +1029,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           sbBdSettingsWrite->setValue( (std::round(value/step) * step) );
         }
 
-        Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
+        const Reg & para = IQBoardPara();
         ID = cbIQDigi->currentIndex();
         if( digiManager->WriteValue(ID, para, std::to_string(sbBdSettingsWrite->value()))){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
@@ -1162,16 +1050,16 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
       connect(leBdSettingsWrite, &QLineEdit::returnPressed, this, [=](){
         if( !enableSignalSlot ) return;
         std::string value = leBdSettingsWrite->text().toStdString();
-        Reg para = PHA::DIG::AllSettings[cbBdSettings->currentIndex()];
+        const Reg & para = IQBoardPara();
         ID = cbIQDigi->currentIndex();
         if( digiManager->WriteValue(ID, para, value)){
           leBdSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para)));
-          sbBdSettingsWrite->setStyleSheet("");
+          leBdSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leBdSettingsRead->setText("fail write value");
-          sbBdSettingsWrite->setStyleSheet("color:red;");
+          leBdSettingsWrite->setStyleSheet("color:red;");   // was sbBdSettingsWrite: a different widget
         }
       });
 
@@ -1225,7 +1113,7 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
         leChSettingsWrite->setText(QString::fromStdString(value));
         leChSettingsWrite->setStyleSheet("");
 
-        Reg para = PHA::CH::AllSettings[cbChSettings->currentIndex()];
+        const Reg & para = IQChannelPara();
         ID = cbIQDigi->currentIndex();
         int ch_index = cbIQCh->currentIndex();
         if( digiManager->WriteValue(ID, para, value, ch_index) ){
@@ -1251,11 +1139,8 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
           sbChSettingsWrite->setValue( (std::round(value/step) * step) );
         }
         
+        const Reg & para = IQChannelPara();
         ID = cbIQDigi->currentIndex();
-        Reg para ;
-        if ( digiManager->GetFPGAType(ID) == DPPType::PHA) para = PHA::CH::AllSettings[cbChSettings->currentIndex()];
-        if ( digiManager->GetFPGAType(ID) == DPPType::PSD) para = PSD::CH::AllSettings[cbChSettings->currentIndex()];
-
         int ch_index = cbIQCh->currentIndex();
         if( digiManager->WriteValue(ID, para, std::to_string(sbChSettingsWrite->value()), ch_index)){
           leChSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para, ch_index)));
@@ -1275,17 +1160,17 @@ DigiSettingsPanel::DigiSettingsPanel(DigiManager * digiManager, unsigned short n
       connect(leChSettingsWrite, &QLineEdit::returnPressed, this, [=](){
         if( !enableSignalSlot ) return;
         std::string value = leChSettingsWrite->text().toStdString();
-        Reg para = PHA::CH::AllSettings[cbChSettings->currentIndex()];
+        const Reg & para = IQChannelPara();
         ID = cbIQDigi->currentIndex();
         int ch_index = cbIQCh->currentIndex();
         if( digiManager->WriteValue(ID, para, value, ch_index)){
           leChSettingsRead->setText( QString::fromStdString(digiManager->ReadValue(ID, para, ch_index)));
-          sbChSettingsWrite->setStyleSheet("");
+          leChSettingsWrite->setStyleSheet("");
           UpdatePanelFromMemory();
           UpdateOtherPanels();
         }else{
           leChSettingsRead->setText("fail write value");
-          sbChSettingsWrite->setStyleSheet("color:red;");
+          leChSettingsWrite->setStyleSheet("color:red;");   // was sbChSettingsWrite, see the board row
         }
       });
 
@@ -1488,57 +1373,16 @@ void DigiSettingsPanel::SetupPHAChannels(unsigned short digiID){
         enableSignalSlot = false;
         unsigned short ch = digiManager->GetNChannels(digiID);
         //printf("index = %d, ch = %d\n", index, ch);
-        FillComboBoxValueFromMemory(cbbOnOff[ID][ch], PHA::CH::ChannelEnable, index);
-        FillSpinBoxValueFromMemory(spbDCOffset[ID][ch], PHA::CH::DC_Offset, index);
-        FillSpinBoxValueFromMemory(spbThreshold[ID][ch], PHA::CH::TriggerThreshold, index);
-        FillComboBoxValueFromMemory(cbbParity[ID][ch], PHA::CH::Polarity, index);
-        FillSpinBoxValueFromMemory(spbRecordLength[ID][ch], PHA::CH::RecordLength, index);
-        FillSpinBoxValueFromMemory(spbPreTrigger[ID][ch], PHA::CH::PreTrigger, index);
-
-        FillComboBoxValueFromMemory(cbbWaveSource[ID][ch], PHA::CH::WaveDataSource, index);
-        FillComboBoxValueFromMemory(cbbWaveRes[ID][ch], PHA::CH::WaveResolution, index);
-        FillComboBoxValueFromMemory(cbbWaveSave[ID][ch], PHA::CH::WaveSaving, index);
-
-        FillComboBoxValueFromMemory(cbbAnaProbe0[ID][ch], PHA::CH::WaveAnalogProbe0, index);
-        FillComboBoxValueFromMemory(cbbAnaProbe1[ID][ch], PHA::CH::WaveAnalogProbe1, index);
-        FillComboBoxValueFromMemory(cbbDigProbe0[ID][ch], PHA::CH::WaveDigitalProbe0, index);
-        FillComboBoxValueFromMemory(cbbDigProbe1[ID][ch], PHA::CH::WaveDigitalProbe1, index);
-        FillComboBoxValueFromMemory(cbbDigProbe2[ID][ch], PHA::CH::WaveDigitalProbe2, index);
-        FillComboBoxValueFromMemory(cbbDigProbe3[ID][ch], PHA::CH::WaveDigitalProbe3, index);
-
-        FillComboBoxValueFromMemory(cbbEventSelector[ID][ch], PHA::CH::EventSelector, index);
-        FillComboBoxValueFromMemory(cbbWaveSelector[ID][ch], PHA::CH::WaveSelector, index);
-        FillSpinBoxValueFromMemory(spbEnergySkimLow[ID][ch], PHA::CH::EnergySkimLowDiscriminator, index);
-        FillSpinBoxValueFromMemory(spbEnergySkimHigh[ID][ch], PHA::CH::EnergySkimHighDiscriminator, index);
-
-        FillComboBoxValueFromMemory(cbbEvtTrigger[ID][ch], PHA::CH::EventTriggerSource, index);
-        FillComboBoxValueFromMemory(cbbWaveTrigger[ID][ch], PHA::CH::WaveTriggerSource, index);
-        FillComboBoxValueFromMemory(cbbChVetoSrc[ID][ch], PHA::CH::ChannelVetoSource, index);
-        FillComboBoxValueFromMemory(cbbCoinMask[ID][ch], PHA::CH::CoincidenceMask, index);
-        FillComboBoxValueFromMemory(cbbAntiCoinMask[ID][ch], PHA::CH::AntiCoincidenceMask, index);
-        FillSpinBoxValueFromMemory(spbCoinLength[ID][ch], PHA::CH::CoincidenceLength, index);
-        FillSpinBoxValueFromMemory(spbADCVetoWidth[ID][ch], PHA::CH::ADCVetoWidth, index);
-        FillSpinBoxValueFromMemory(spbSelfTriggerWidth[ID][ch], PHA::CH::SelfTriggerWidth, index);
+        /// One channel's values into the master row, from the helpers UpdatePanelFromMemory
+        /// uses for the per-channel rows: the same widgets, the same order, filled from the
+        /// same cache. (row, ch): the master row lives at widget index nChannels, the value
+        /// shown is the picked channel's. Master:ab52d29.
+        FillCommonChannelWidgets(ch, index);
 
         unsigned long  mask = Utility::TenBase(digiManager->ReadValueFromCache(ID, PHA::CH::ChannelsTriggerMask, cbChPick[ID]->currentData().toInt()));
         leTriggerMask[ID][ch]->setText("0x" + QString::number(mask, 16).toUpper());
 
-        //-------- PHA
-        FillSpinBoxValueFromMemory(spbInputRiseTime[ID][ch], PHA::CH::TimeFilterRiseTime, index);
-        FillSpinBoxValueFromMemory(spbTriggerGuard[ID][ch], PHA::CH::TimeFilterRetriggerGuard, index);
-        FillComboBoxValueFromMemory(cbbLowFilter[ID][ch], PHA::CH::EnergyFilterLowFreqFilter, index);
-
-        FillSpinBoxValueFromMemory(spbTrapRiseTime[ID][ch], PHA::CH::EnergyFilterRiseTime, index);
-        FillSpinBoxValueFromMemory(spbTrapFlatTop[ID][ch], PHA::CH::EnergyFilterFlatTop, index);
-        FillSpinBoxValueFromMemory(spbTrapPoleZero[ID][ch], PHA::CH::EnergyFilterPoleZero, index);
-
-        FillSpinBoxValueFromMemory(spbPeaking[ID][ch], PHA::CH::EnergyFilterPeakingPosition, index);
-        FillSpinBoxValueFromMemory(spbBaselineGuard[ID][ch], PHA::CH::EnergyFilterBaselineGuard, index);
-        FillSpinBoxValueFromMemory(spbPileupGuard[ID][ch], PHA::CH::EnergyFilterPileUpGuard, index);
-
-        FillComboBoxValueFromMemory(cbbBaselineAvg[ID][ch], PHA::CH::EnergyFilterBaselineAvg, index);
-        FillComboBoxValueFromMemory(cbbPeakingAvg[ID][ch], PHA::CH::EnergyFilterPeakingAvg, index);
-        FillSpinBoxValueFromMemory(spbFineGain[ID][ch], PHA::CH::EnergyFilterFineGain, index);
+        FillPHAChannelWidgets(ch, index);
 
         enableSignalSlot = true;
       }
@@ -1664,7 +1508,10 @@ void DigiSettingsPanel::SetupPHAChannels(unsigned short digiID){
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        leTriggerMask[ID][ch]->setStyleSheet("color:red;");
+        /// The text above was already reformatted to 0x... on the way in, so on a refusal the box
+        /// shows a mask the board does not have. UpdatePanelFromMemory refills it (and the map
+        /// beside it) from the cache. master:7141f50.
+        ReportWriteFail(leTriggerMask[ID][ch]);
       }
     });
 
@@ -1725,11 +1572,11 @@ void DigiSettingsPanel::SetupPHAChannels(unsigned short digiID){
     for( int ch = 0; ch < digiManager->GetNChannels(digiID); ch++){
       //Set color of some combox
       cbbOnOff[digiID][ch]->setItemData(1, QBrush(orangeColor), Qt::ForegroundRole);
-      connect(cbbOnOff[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ cbbOnOff[ID][ch]->setStyleSheet(index == 1 ? "color : orange;" : "");});
+      connect(cbbOnOff[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ SetWarnColor(cbbOnOff[ID][ch], index); });
       cbbParity[digiID][ch]->setItemData(1, QBrush(orangeColor), Qt::ForegroundRole);
-      connect(cbbParity[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ cbbParity[ID][ch]->setStyleSheet(index == 1 ?  "color : orange;" : "");});
+      connect(cbbParity[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ SetWarnColor(cbbParity[ID][ch], index); });
       cbbLowFilter[digiID][ch]->setItemData(1, QBrush(orangeColor), Qt::ForegroundRole);
-      connect(cbbLowFilter[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ cbbLowFilter[ID][ch]->setStyleSheet(index == 1 ? "color : orange;": "");});
+      connect(cbbLowFilter[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ SetWarnColor(cbbLowFilter[ID][ch], index); });
     }
 
   }
@@ -1847,66 +1694,16 @@ void DigiSettingsPanel::SetupPSDChannels(unsigned short digiID){
         enableSignalSlot = false;
         unsigned short ch = digiManager->GetNChannels(digiID);
         //printf("index = %d, ch = %d\n", index, ch);
-        FillComboBoxValueFromMemory(cbbOnOff[ID][ch], PHA::CH::ChannelEnable, index);
-        FillSpinBoxValueFromMemory(spbDCOffset[ID][ch], PHA::CH::DC_Offset, index);
-        FillSpinBoxValueFromMemory(spbThreshold[ID][ch], PHA::CH::TriggerThreshold, index);
-        FillComboBoxValueFromMemory(cbbParity[ID][ch], PHA::CH::Polarity, index);
-        FillSpinBoxValueFromMemory(spbRecordLength[ID][ch], PHA::CH::RecordLength, index);
-        FillSpinBoxValueFromMemory(spbPreTrigger[ID][ch], PHA::CH::PreTrigger, index);
-
-        FillComboBoxValueFromMemory(cbbWaveSource[ID][ch], PHA::CH::WaveDataSource, index);
-        FillComboBoxValueFromMemory(cbbWaveRes[ID][ch], PHA::CH::WaveResolution, index);
-        FillComboBoxValueFromMemory(cbbWaveSave[ID][ch], PHA::CH::WaveSaving, index);
-
-        FillComboBoxValueFromMemory(cbbAnaProbe0[ID][ch], PHA::CH::WaveAnalogProbe0, index);
-        FillComboBoxValueFromMemory(cbbAnaProbe1[ID][ch], PHA::CH::WaveAnalogProbe1, index);
-        FillComboBoxValueFromMemory(cbbDigProbe0[ID][ch], PHA::CH::WaveDigitalProbe0, index);
-        FillComboBoxValueFromMemory(cbbDigProbe1[ID][ch], PHA::CH::WaveDigitalProbe1, index);
-        FillComboBoxValueFromMemory(cbbDigProbe2[ID][ch], PHA::CH::WaveDigitalProbe2, index);
-        FillComboBoxValueFromMemory(cbbDigProbe3[ID][ch], PHA::CH::WaveDigitalProbe3, index);
-
-        FillComboBoxValueFromMemory(cbbEventSelector[ID][ch], PHA::CH::EventSelector, index);
-        FillComboBoxValueFromMemory(cbbWaveSelector[ID][ch], PHA::CH::WaveSelector, index);
-        FillSpinBoxValueFromMemory(spbEnergySkimLow[ID][ch], PHA::CH::EnergySkimLowDiscriminator, index);
-        FillSpinBoxValueFromMemory(spbEnergySkimHigh[ID][ch], PHA::CH::EnergySkimHighDiscriminator, index);
-
-        FillComboBoxValueFromMemory(cbbEvtTrigger[ID][ch], PHA::CH::EventTriggerSource, index);
-        FillComboBoxValueFromMemory(cbbWaveTrigger[ID][ch], PHA::CH::WaveTriggerSource, index);
-        FillComboBoxValueFromMemory(cbbChVetoSrc[ID][ch], PHA::CH::ChannelVetoSource, index);
-        FillComboBoxValueFromMemory(cbbCoinMask[ID][ch], PHA::CH::CoincidenceMask, index);
-        FillComboBoxValueFromMemory(cbbAntiCoinMask[ID][ch], PHA::CH::AntiCoincidenceMask, index);
-        FillSpinBoxValueFromMemory(spbCoinLength[ID][ch], PHA::CH::CoincidenceLength, index);
-        FillSpinBoxValueFromMemory(spbADCVetoWidth[ID][ch], PHA::CH::ADCVetoWidth, index);
-        FillSpinBoxValueFromMemory(spbSelfTriggerWidth[ID][ch], PHA::CH::SelfTriggerWidth, index);
+        /// One channel's values into the master row, from the helpers UpdatePanelFromMemory
+        /// uses for the per-channel rows: the same widgets, the same order, filled from the
+        /// same cache. (row, ch): the master row lives at widget index nChannels, the value
+        /// shown is the picked channel's. Master:ab52d29.
+        FillCommonChannelWidgets(ch, index);
 
         unsigned long  mask = Utility::TenBase(digiManager->ReadValueFromCache(ID, PHA::CH::ChannelsTriggerMask, cbChPick[ID]->currentData().toInt()));
         leTriggerMask[ID][ch]->setText("0x" + QString::number(mask, 16).toUpper());
 
-        //-------- PSD
-        FillComboBoxValueFromMemory(cbbADCInputBaselineAvg[ID][ch], PSD::CH::ADCInputBaselineAvg, index);
-        FillSpinBoxValueFromMemory(spbAbsBaseline[ID][ch], PSD::CH::AbsoluteBaseline, index);
-        FillSpinBoxValueFromMemory(spbADCInputBaselineGuard[ID][ch], PSD::CH::ADCInputBaselineGuard, index);
-
-        FillComboBoxValueFromMemory(cbbTriggerFilter[ID][ch], PSD::CH::TriggerFilterSelection, index);
-        FillComboBoxValueFromMemory(cbbTriggerHysteresis[ID][ch], PSD::CH::TriggerHysteresis, index);
-        FillSpinBoxValueFromMemory(spbCFDDelay[ID][ch], PSD::CH::CFDDelay, index);
-        FillSpinBoxValueFromMemory(spbCFDFraction[ID][ch], PSD::CH::CFDFraction, index);
-        FillComboBoxValueFromMemory(cbbSmoothingFactor[ID][ch], PSD::CH::SmoothingFactor, index);
-        FillComboBoxValueFromMemory(cbbChargeSmooting[ID][ch], PSD::CH::ChargeSmoothing, index);
-        FillComboBoxValueFromMemory(cbbTimeFilterSmoothing[ID][ch], PSD::CH::TimeFilterSmoothing, index);
-        FillSpinBoxValueFromMemory(spbTimeFilterReTriggerGuard[ID][ch], PSD::CH::TimeFilterRetriggerGuard, index);
-        FillSpinBoxValueFromMemory(spbPileupGap[ID][ch], PSD::CH::PileupGap, index);
-
-        FillSpinBoxValueFromMemory(spbGateLong[ID][ch], PSD::CH::GateLongLength, index);
-        FillSpinBoxValueFromMemory(spbGateShort[ID][ch], PSD::CH::GateShortLength, index);
-        FillSpinBoxValueFromMemory(spbGateOffset[ID][ch], PSD::CH::GateOffset, index);
-        FillSpinBoxValueFromMemory(spbLongChargeIntergratorPedestal[ID][ch], PSD::CH::LongChargeIntegratorPedestal, index);
-        FillSpinBoxValueFromMemory(spbShortChargeIntergratorPedestal[ID][ch], PSD::CH::ShortChargeIntegratorPedestal, index);
-        FillComboBoxValueFromMemory(cbbEnergyGain[ID][ch], PSD::CH::EnergyGain, index);
-
-        FillSpinBoxValueFromMemory(spbNeutronThreshold[ID][ch], PSD::CH::NeutronThreshold, index);
-        FillComboBoxValueFromMemory(cbbEventNeutronReject[ID][ch], PSD::CH::EventNeutronReject, index);
-        FillComboBoxValueFromMemory(cbbWaveNeutronReject[ID][ch], PSD::CH::WaveNeutronReject, index);
+        FillPSDChannelWidgets(ch, index);
 
         enableSignalSlot = true;
       }
@@ -2027,7 +1824,10 @@ void DigiSettingsPanel::SetupPSDChannels(unsigned short digiID){
         UpdatePanelFromMemory();
         UpdateOtherPanels();
       }else{
-        leTriggerMask[ID][ch]->setStyleSheet("color:red;");
+        /// The text above was already reformatted to 0x... on the way in, so on a refusal the box
+        /// shows a mask the board does not have. UpdatePanelFromMemory refills it (and the map
+        /// beside it) from the cache. master:7141f50.
+        ReportWriteFail(leTriggerMask[ID][ch]);
       }
     });
 
@@ -2116,9 +1916,9 @@ void DigiSettingsPanel::SetupPSDChannels(unsigned short digiID){
     for( int ch = 0; ch < digiManager->GetNChannels(digiID); ch++){
       //Set color of some combox
       cbbOnOff[digiID][ch]->setItemData(1, QBrush(orangeColor), Qt::ForegroundRole);
-      connect(cbbOnOff[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ cbbOnOff[ID][ch]->setStyleSheet(index == 1 ? "color : orange;" : "");});
+      connect(cbbOnOff[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ SetWarnColor(cbbOnOff[ID][ch], index); });
       cbbParity[digiID][ch]->setItemData(1, QBrush(orangeColor), Qt::ForegroundRole);
-      connect(cbbParity[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ cbbParity[ID][ch]->setStyleSheet(index == 1 ?  "color : orange;" : "");});
+      connect(cbbParity[digiID][ch], &RComboBox::currentIndexChanged, this, [=](int index){ SetWarnColor(cbbParity[ID][ch], index); });
     }
 
   }
@@ -2242,12 +2042,16 @@ void DigiSettingsPanel::onTriggerClick(int haha){
 
 
   if( digiManager->WriteValue(iDig, PHA::CH::ChannelsTriggerMask, kaka.toStdString(), ch) ){
+    UpdatePanelFromMemory();
+    UpdateOtherPanels();
   }else{
-    digiManager->ReadValueFromCache(iDig, PHA::CH::ChannelsTriggerMask, ch);
+    /// ReadValueFromCache as a bare statement did nothing with the value; the old code then
+    /// refreshed anyway, which is why the map DID move back -- and why it moved back with no sign
+    /// that anything had failed: the red this click painted is exactly what the refresh erases.
+    /// ReportWriteFail is the one place that says "the board said no", and the change log line the
+    /// write already wrote carries the reason. master:7141f50.
+    ReportWriteFail(nullptr);       // the refill puts the map back to the board's mask
   }
-
-  UpdatePanelFromMemory();
-  UpdateOtherPanels();
 
 }
 
@@ -2622,38 +2426,8 @@ void DigiSettingsPanel::UpdatePanelFromMemory(bool onlyStatus){
     chGainFactor[ID][ch]->setText(QString::fromStdString(digiManager->ReadValueFromCache(ID, PHA::CH::GainFactor, ch)));
     chADCToVolts[ID][ch]->setText(QString::fromStdString(digiManager->ReadValueFromCache(ID, PHA::CH::ADCToVolts, ch)));
 
-    FillComboBoxValueFromMemory(cbbOnOff[ID][ch], PHA::CH::ChannelEnable, ch);
-    FillSpinBoxValueFromMemory(spbRecordLength[ID][ch], PHA::CH::RecordLength, ch);
-    FillSpinBoxValueFromMemory(spbPreTrigger[ID][ch], PHA::CH::PreTrigger, ch);
-    FillSpinBoxValueFromMemory(spbDCOffset[ID][ch], PHA::CH::DC_Offset, ch);
-    FillSpinBoxValueFromMemory(spbThreshold[ID][ch], PHA::CH::TriggerThreshold, ch);
-
-    FillComboBoxValueFromMemory(cbbParity[ID][ch], PHA::CH::Polarity, ch);
-    FillComboBoxValueFromMemory(cbbWaveSource[ID][ch], PHA::CH::WaveDataSource, ch);
-    FillComboBoxValueFromMemory(cbbWaveRes[ID][ch], PHA::CH::WaveResolution, ch);
-    FillComboBoxValueFromMemory(cbbWaveSave[ID][ch], PHA::CH::WaveSaving, ch);
-
-    FillComboBoxValueFromMemory(cbbEvtTrigger[ID][ch], PHA::CH::EventTriggerSource, ch);
-    FillComboBoxValueFromMemory(cbbWaveTrigger[ID][ch], PHA::CH::WaveTriggerSource, ch);
-    FillComboBoxValueFromMemory(cbbCoinMask[ID][ch], PHA::CH::CoincidenceMask, ch);
-    FillComboBoxValueFromMemory(cbbAntiCoinMask[ID][ch], PHA::CH::AntiCoincidenceMask, ch);
-    FillSpinBoxValueFromMemory(spbCoinLength[ID][ch], PHA::CH::CoincidenceLength, ch);
-
-    FillComboBoxValueFromMemory(cbbChVetoSrc[ID][ch], PHA::CH::ChannelVetoSource, ch);
-    FillSpinBoxValueFromMemory(spbADCVetoWidth[ID][ch], PHA::CH::ADCVetoWidth, ch);
-    FillSpinBoxValueFromMemory(spbSelfTriggerWidth[ID][ch], PHA::CH::SelfTriggerWidth, ch);
-
-    FillComboBoxValueFromMemory(cbbEventSelector[ID][ch], PHA::CH::EventSelector, ch);
-    FillComboBoxValueFromMemory(cbbWaveSelector[ID][ch], PHA::CH::WaveSelector, ch);
-    FillSpinBoxValueFromMemory(spbEnergySkimLow[ID][ch], PHA::CH::EnergySkimLowDiscriminator, ch);
-    FillSpinBoxValueFromMemory(spbEnergySkimHigh[ID][ch], PHA::CH::EnergySkimHighDiscriminator, ch);
-
-    FillComboBoxValueFromMemory(cbbAnaProbe0[ID][ch], PHA::CH::WaveAnalogProbe0, ch);
-    FillComboBoxValueFromMemory(cbbAnaProbe1[ID][ch], PHA::CH::WaveAnalogProbe1, ch);
-    FillComboBoxValueFromMemory(cbbDigProbe0[ID][ch], PHA::CH::WaveDigitalProbe0, ch);
-    FillComboBoxValueFromMemory(cbbDigProbe1[ID][ch], PHA::CH::WaveDigitalProbe1, ch);
-    FillComboBoxValueFromMemory(cbbDigProbe2[ID][ch], PHA::CH::WaveDigitalProbe2, ch);
-    FillComboBoxValueFromMemory(cbbDigProbe3[ID][ch], PHA::CH::WaveDigitalProbe3, ch);
+    /// Every per-channel widget this board has, from the cache. See FillCommonChannelWidgets.
+    FillCommonChannelWidgets(ch, ch);
 
     std::string itlConnect = digiManager->ReadValueFromCache(ID, PHA::CH::ITLConnect, ch);
     if( itlConnect == "Disabled" ) {
@@ -2672,53 +2446,9 @@ void DigiSettingsPanel::UpdatePanelFromMemory(bool onlyStatus){
       SetStyleIfChanged(chITLConnect[ID][ch][1], "background-color : green;");
     }
 
-    if( digiManager->GetFPGAType(ID) == DPPType::PHA ) {
+    if( digiManager->GetFPGAType(ID) == DPPType::PHA ) FillPHAChannelWidgets(ch, ch);
 
-      FillSpinBoxValueFromMemory(spbInputRiseTime[ID][ch], PHA::CH::TimeFilterRiseTime, ch);
-      FillSpinBoxValueFromMemory(spbTriggerGuard[ID][ch], PHA::CH::TimeFilterRetriggerGuard, ch);
-      FillComboBoxValueFromMemory(cbbLowFilter[ID][ch], PHA::CH::EnergyFilterLowFreqFilter, ch);
-
-      FillSpinBoxValueFromMemory(spbTrapRiseTime[ID][ch], PHA::CH::EnergyFilterRiseTime, ch);
-      FillSpinBoxValueFromMemory(spbTrapFlatTop[ID][ch], PHA::CH::EnergyFilterFlatTop, ch);
-      FillSpinBoxValueFromMemory(spbTrapPoleZero[ID][ch], PHA::CH::EnergyFilterPoleZero, ch);
-      
-      FillSpinBoxValueFromMemory(spbPeaking[ID][ch], PHA::CH::EnergyFilterPeakingPosition, ch);
-      FillSpinBoxValueFromMemory(spbBaselineGuard[ID][ch], PHA::CH::EnergyFilterBaselineGuard, ch);
-      FillSpinBoxValueFromMemory(spbPileupGuard[ID][ch], PHA::CH::EnergyFilterPileUpGuard, ch);
-      
-      FillComboBoxValueFromMemory(cbbBaselineAvg[ID][ch], PHA::CH::EnergyFilterBaselineAvg, ch);
-      FillSpinBoxValueFromMemory(spbFineGain[ID][ch], PHA::CH::EnergyFilterFineGain, ch);
-      FillComboBoxValueFromMemory(cbbPeakingAvg[ID][ch], PHA::CH::EnergyFilterPeakingAvg, ch);
-
-    }
-
-    if( digiManager->GetFPGAType(ID) == DPPType::PSD){
-
-      FillComboBoxValueFromMemory(cbbADCInputBaselineAvg[ID][ch], PSD::CH::ADCInputBaselineAvg, ch);
-      FillSpinBoxValueFromMemory(spbAbsBaseline[ID][ch], PSD::CH::AbsoluteBaseline, ch);
-      FillSpinBoxValueFromMemory(spbADCInputBaselineGuard[ID][ch], PSD::CH::ADCInputBaselineGuard, ch);
-
-      FillComboBoxValueFromMemory(cbbTriggerFilter[ID][ch], PSD::CH::TriggerFilterSelection, ch);
-      FillComboBoxValueFromMemory(cbbTriggerHysteresis[ID][ch], PSD::CH::TriggerHysteresis, ch);
-      FillSpinBoxValueFromMemory(spbCFDDelay[ID][ch], PSD::CH::CFDDelay, ch);
-      FillSpinBoxValueFromMemory(spbCFDFraction[ID][ch], PSD::CH::CFDFraction, ch);
-      FillComboBoxValueFromMemory(cbbSmoothingFactor[ID][ch], PSD::CH::SmoothingFactor, ch);
-      FillComboBoxValueFromMemory(cbbChargeSmooting[ID][ch], PSD::CH::ChargeSmoothing, ch);
-      FillComboBoxValueFromMemory(cbbTimeFilterSmoothing[ID][ch], PSD::CH::TimeFilterSmoothing, ch);
-      FillSpinBoxValueFromMemory(spbTimeFilterReTriggerGuard[ID][ch], PSD::CH::TimeFilterRetriggerGuard, ch);
-      FillSpinBoxValueFromMemory(spbPileupGap[ID][ch], PSD::CH::PileupGap, ch);
-
-      FillSpinBoxValueFromMemory(spbGateLong[ID][ch], PSD::CH::GateLongLength, ch);
-      FillSpinBoxValueFromMemory(spbGateShort[ID][ch], PSD::CH::GateShortLength, ch);
-      FillSpinBoxValueFromMemory(spbGateOffset[ID][ch], PSD::CH::GateOffset, ch);
-      FillSpinBoxValueFromMemory(spbLongChargeIntergratorPedestal[ID][ch], PSD::CH::LongChargeIntegratorPedestal, ch);
-      FillSpinBoxValueFromMemory(spbShortChargeIntergratorPedestal[ID][ch], PSD::CH::ShortChargeIntegratorPedestal, ch);
-      FillComboBoxValueFromMemory(cbbEnergyGain[ID][ch], PSD::CH::EnergyGain, ch);
-
-      FillSpinBoxValueFromMemory(spbNeutronThreshold[ID][ch], PSD::CH::NeutronThreshold, ch);
-      FillComboBoxValueFromMemory(cbbEventNeutronReject[ID][ch], PSD::CH::EventNeutronReject, ch);
-      FillComboBoxValueFromMemory(cbbWaveNeutronReject[ID][ch], PSD::CH::WaveNeutronReject, ch);
-    }
+    if( digiManager->GetFPGAType(ID) == DPPType::PSD ) FillPSDChannelWidgets(ch, ch);
   }
 
   //------ Trigger Mask
@@ -2856,8 +2586,13 @@ void DigiSettingsPanel::SetStartSource(){
       ckbStartSource[ID][i]->setStyleSheet("");
     }
   }else{
+    /// The boxes show which sources the user just ticked; the board kept its own. Refill first
+    /// (UpdatePanelFromMemory sets every check state from the cache), then mark the group -- red on
+    /// every box because it is the combination that was refused, not one checkbox. Same rule as the
+    /// Setup* boxes' ReportWriteFail, kept visible here because that helper marks one widget.
+    UpdatePanelFromMemory();
     for( int i = 0; i < (int) PHA::DIG::StartSource.GetAnswers().size(); i++){
-      ckbStartSource[ID][i]->setStyleSheet("background-color : red");
+      SetStyleIfChanged(ckbStartSource[ID][i], "background-color : red");
     }
   }
 }
@@ -2883,8 +2618,9 @@ void DigiSettingsPanel::SetGlobalTriggerSource(){
       ckbGlbTrgSource[ID][i]->setStyleSheet("");
     }
   }else{
+    UpdatePanelFromMemory();   // see SetStartSource above: show the board's sources, then mark
     for( int i = 0; i < (int) PHA::DIG::GlobalTriggerSource.GetAnswers().size(); i++){
-      ckbGlbTrgSource[ID][i]->setStyleSheet("background-color : red");
+      SetStyleIfChanged(ckbGlbTrgSource[ID][i], "background-color : red");
     }
   }
 
@@ -2892,19 +2628,15 @@ void DigiSettingsPanel::SetGlobalTriggerSource(){
 
 
 //^###########################################################################
-void DigiSettingsPanel::SetupShortComboBox(RComboBox *&cbb, Reg para){
-  for( int i = 0 ; i < (int) para.GetAnswers().size(); i++){
-    cbb->addItem(QString::fromStdString((para.GetAnswers())[i].second), 
-                QString::fromStdString((para.GetAnswers())[i].first));
+void DigiSettingsPanel::SetupComboBox(RComboBox *&cbb, const Reg & para, int ch_index, bool isMaster, QString labelTxt, QGridLayout *layout, int row, int col, int srow, int scol, int labelSpan){
+  if( !labelTxt.isEmpty() ){
+    QLabel * lb = new QLabel(labelTxt, this);
+    layout->addWidget(lb, row, col, 1, labelSpan);
+    lb->setAlignment(Qt::AlignRight | Qt::AlignCenter);
+    col += labelSpan;
   }
-}
-
-void DigiSettingsPanel::SetupComboBox(RComboBox *&cbb, const Reg para, int ch_index, bool isMaster, QString labelTxt, QGridLayout *layout, int row, int col, int srow, int scol){
-  QLabel * lb = new QLabel(labelTxt, this); 
-  layout->addWidget(lb, row, col);
-  lb->setAlignment(Qt::AlignRight | Qt::AlignCenter);
   cbb = new RComboBox(this);
-  layout->addWidget(cbb, row, col+1, srow, scol);
+  layout->addWidget(cbb, row, col, srow, scol);
   for( int i = 0 ; i < (int) para.GetAnswers().size(); i++){
     cbb->addItem(QString::fromStdString((para.GetAnswers())[i].second), QString::fromStdString((para.GetAnswers())[i].first));
   }
@@ -2921,16 +2653,37 @@ void DigiSettingsPanel::SetupComboBox(RComboBox *&cbb, const Reg para, int ch_in
       UpdatePanelFromMemory();
       UpdateOtherPanels();
     }else{
-      cbb->setStyleSheet("color:red;");
+      /// master:7141f50. The red text ALONE was the old behavior, and it was a lie by omission: the
+      /// box kept showing the value the board had just refused, standing there beside every other
+      /// box that had moved on. Refill from the cache first, then mark.
+      ReportWriteFail(cbb);
     }
   });
 }
 
-void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_index, bool isMaster, QString labelTxt, QGridLayout *layout, int row, int col, int srow, int scol){
-  QLabel * lb = new QLabel(labelTxt, this); 
-  layout->addWidget(lb, row, col);
-  lb->setAlignment(Qt::AlignRight| Qt::AlignCenter);
-  spb = new RSpinBox(this);  
+/// A failed write leaves the board unchanged, so the widget must not keep showing the value the
+/// user typed: refill every widget from the cache (which holds what the board reported), then
+/// mark this one red (the change log has already said why). w may be null for a button whose state
+/// IS its background colour (ITL, trigger map): the refill already shows the board's state there.
+/// master:7141f50.
+void DigiSettingsPanel::ReportWriteFail(QWidget * w){
+  UpdatePanelFromMemory();
+  if( w ) w->setStyleSheet(WRITE_FAIL_STYLE);
+}
+
+void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg & para, int ch_index, bool isMaster, QString labelTxt, QGridLayout *layout, int row, int col, int srow, int scol, int labelSpan, bool snapToStep){
+  if( !labelTxt.isEmpty() ){
+    QLabel * lb = new QLabel(labelTxt, this);
+    layout->addWidget(lb, row, col, 1, labelSpan);
+    lb->setAlignment(Qt::AlignRight| Qt::AlignCenter);
+    col += labelSpan;
+  }
+  spb = new RSpinBox(this);
+  /// A FLOAT parameter shows as many decimals as its step (Fine Gain 0.001, VGA 0.5 dB). Before
+  /// the range: QDoubleSpinBox rounds min/max to the current decimals.
+  if( para.GetAnswerType() == ANSTYPE::FLOAT && para.GetAnswers().size() >= 3 ){
+    spb->SetDecimalsFromStep(para.GetAnswers()[2].first);
+  }
   if( isMaster ){
     spb->setMinimum(qMin(-1.0, atof( para.GetAnswers()[0].first.c_str())));
   }else{
@@ -2944,10 +2697,13 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
     printf("--- missed. %s\n", para.GetPara().c_str());
   }
   spb->SetToolTip( atof( para.GetAnswers()[0].first.c_str()));
-  layout->addWidget(spb, row, col + 1, srow, scol);
+  layout->addWidget(spb, row, col, srow, scol);
+  /// The parameter's own step, kept apart from the wheel step a caller may set afterwards
+  /// (BoardVetoWidth's wheel is 20 ns while its values are multiples of 1).
+  const double regStep = ( para.GetAnswers().size() >= 3 ) ? atof(para.GetAnswers()[2].first.c_str()) : 1.0;
 
-  connect(spb, &RSpinBox::valueChanged, this, [=](){ 
-    if( !enableSignalSlot ) return; 
+  connect(spb, &RSpinBox::valueChanged, this, [=](){
+    if( !enableSignalSlot ) return;
     /// The user typed a value, so this box is no longer showing the "channels differ" placeholder.
     /// Cleared here rather than compared by value: -1 is a LEGAL setting for some parameters, so
     /// "is it -1" cannot distinguish a placeholder from a real value. master:d1236b7.
@@ -2960,44 +2716,33 @@ void DigiSettingsPanel::SetupSpinBox(RSpinBox *&spb, const Reg para, int ch_inde
     /// EVERY channel to it -- measured live on VX2745 SN 32575 before this guard existed: with ch0 at
     /// 60 % and ch1 at 40 %, pressing Enter on the blanked DC_Offset master box sent
     /// "/ch/0..63/par/DCOffset" = 0 (ClampToRange maps the -1 placeholder to the parameter's minimum
-    /// of 0) and all 64 channels went to 0.000. The old guard here tested `value() == -999`, which
-    /// nothing ever SETS -- the blank is -1 -- so it could not fire. master:d1236b7.
+    /// of 0) and all 64 channels went to 0.000. The guard before d1236b7 tested `value() == -999`,
+    /// which nothing ever SETS -- the blank is -1 -- so it could not fire. master:d1236b7.
     if( isMaster && spb->property("mixed").toBool() ){
       SendLogMsg("Digi-" + QString::number(digiManager->GetSerialNumber(ID)) + "|"
                  + QString::fromStdString(para.GetPara())
                  + ", CH:All | channels differ, type a value first. Nothing written.");
       return;
     }
-    if( spb->decimals() == 0 && spb->singleStep() != 1) {
-      double step = spb->singleStep();
-      double value = spb->value();
-      spb->setValue( (std::round(value/step) * step) );
+    /// Integers are clamped and snapped by Digitizer2Gen::WriteValue (from the parameter's minimum),
+    /// and the panel then shows what was written. Decimal boxes are not, so snapToStep does it here
+    /// -- the two clock-out delays, whose board unit is multiples of 74.074 ps.
+    if( snapToStep && regStep > 0 ){
+      spb->setValue( std::round(spb->value() / regStep) * regStep );
     }
     int index = ( ch_index == -1 && isMaster ?  cbChPick[ID]->currentData().toInt() : ch_index);
+    /// InputDelay is shown in ns but written in 8 ns units -- its own conversion, kept apart from
+    /// ValueString() (master:6b5b8d4, P33): the /8 tick produces its own truncation on purpose.
+    const std::string valueStr = ( para.GetPara() == PHA::GROUP::InputDelay.GetPara() )
+                               ? std::to_string((int)(spb->value()/8))
+                               : spb->ValueString();
 
-    if( para.GetPara() == PHA::GROUP::InputDelay.GetPara() ){
-
-      if( digiManager->WriteValue(ID, para, std::to_string((int)(spb->value()/8)), index)){
-        spb->setStyleSheet("");
-        UpdatePanelFromMemory();
-        UpdateOtherPanels();
-      }else{
-        spb->setStyleSheet("color:red;");
-      }
-
-      // printf("============%d| %s \n", index, digiManager->ReadValue(ID, PHA::GROUP::InputDelay, index).c_str());
-
-
+    if( digiManager->WriteValue(ID, para, valueStr, index)){
+      spb->setStyleSheet("");
+      UpdatePanelFromMemory();
+      UpdateOtherPanels();
     }else{
-      /// ValueString(), not to_string((int)...): master:6b5b8d4 (P33), see RSpinBox::ValueString.
-      /// The InputDelay branch above keeps its own /8 tick conversion -- do not unify them.
-      if( digiManager->WriteValue(ID, para, spb->ValueString(), index)){
-        spb->setStyleSheet("");
-        UpdatePanelFromMemory();
-        UpdateOtherPanels();
-      }else{
-        spb->setStyleSheet("color:red;");
-      }
+      ReportWriteFail(spb);   // master:7141f50, see SetupComboBox for why red text alone is not enough
     }
   });
 }
@@ -3087,7 +2832,7 @@ void DigiSettingsPanel::SyncSpinBox(RSpinBox *(&spb)[][MaxNumberOfChannel+1], in
   }
 }
 
-void DigiSettingsPanel::SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1], const Reg para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel){
+void DigiSettingsPanel::SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1], const Reg & para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel){
   QWidget * tabPage = new QWidget(this); tabWidget->addTab(tabPage, text);
   QGridLayout * allLayout = new QGridLayout(tabPage); 
   //allLayout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
@@ -3099,7 +2844,7 @@ void DigiSettingsPanel::SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1]
   }
 }
 
-void DigiSettingsPanel::SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel + 1], const Reg para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel, int nCol){
+void DigiSettingsPanel::SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel + 1], const Reg & para, QString text, QTabWidget *tabWidget, int iDigi, int nChannel, int nCol){
   QWidget * tabPage = new QWidget(this); tabWidget->addTab(tabPage, text);
   QGridLayout * allLayout = new QGridLayout(tabPage); 
   //allLayout->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
@@ -3111,16 +2856,16 @@ void DigiSettingsPanel::SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel 
   }
 }
 
-void DigiSettingsPanel::FillComboBoxValueFromMemory(RComboBox *&cbb, const Reg para, int ch_index){
+void DigiSettingsPanel::FillComboBoxValueFromMemory(RComboBox *&cbb, const Reg & para, int ch_index){
   QString result = QString::fromStdString(digiManager->ReadValueFromCache(ID, para, ch_index < 0 ? 0 : ch_index));
   int index = cbb->findData(result);
   if( index >= 0 && index < cbb->count()) {
     cbb->setCurrentIndex(index);
   }
-  if( cbb->styleSheet() == "color:red;" ) cbb->setStyleSheet("");
+  if( HasWriteFailMark(cbb) ) cbb->setStyleSheet("");   // a later refresh clears a failed write
 }
 
-void DigiSettingsPanel::FillSpinBoxValueFromMemory(RSpinBox *&spb, const Reg para, int ch_index){
+void DigiSettingsPanel::FillSpinBoxValueFromMemory(RSpinBox *&spb, const Reg & para, int ch_index){
   QString result = QString::fromStdString(digiManager->ReadValueFromCache(ID, para, ch_index < 0 ? 0 : ch_index));
   //printf("%s === %s, %d, %p\n", __func__, result.toStdString().c_str(), ID, spb);
 
@@ -3132,6 +2877,103 @@ void DigiSettingsPanel::FillSpinBoxValueFromMemory(RSpinBox *&spb, const Reg par
   spb->setStyleSheet("");
 }
 
+/// -------------------------------------------------- one channel's widgets, filled from the cache
+/// Three callers used to hand-maintain the same list: the refresh below, and the channel pickers
+/// in SetupPHAChannels() and SetupPSDChannels() -- which is why each of the three had the same set
+/// in a DIFFERENT order, and why a parameter added to one of them was so easy to forget in the
+/// others (an omitted line is invisible: the row simply keeps the previous channel's value, and
+/// pressing Enter on it writes that to the newly picked channel). One copy of each set, split the
+/// way the boards are: what every channel has, and what only a PHA or only a PSD channel has.
+///
+/// (row, ch) because the two differ. A per-channel row shows its own channel: Fill*Widgets(ch, ch).
+/// The "all channels" row at widget index nChannels shows whichever channel the picker names, so
+/// the pickers call Fill*Widgets(nChannels, index).
+///
+/// Order inside each is free: every line is a cache read followed by a setValue/setCurrentIndex,
+/// with no range reconfiguration and no dependency on a neighbour, and every caller holds
+/// enableSignalSlot false. master:ab52d29.
+void DigiSettingsPanel::FillCommonChannelWidgets(int row, int ch){
+  FillComboBoxValueFromMemory(cbbOnOff[ID][row], PHA::CH::ChannelEnable, ch);
+  FillSpinBoxValueFromMemory(spbRecordLength[ID][row], PHA::CH::RecordLength, ch);
+  FillSpinBoxValueFromMemory(spbPreTrigger[ID][row], PHA::CH::PreTrigger, ch);
+  FillSpinBoxValueFromMemory(spbDCOffset[ID][row], PHA::CH::DC_Offset, ch);
+  FillSpinBoxValueFromMemory(spbThreshold[ID][row], PHA::CH::TriggerThreshold, ch);
+  FillComboBoxValueFromMemory(cbbParity[ID][row], PHA::CH::Polarity, ch);
+  FillComboBoxValueFromMemory(cbbWaveSource[ID][row], PHA::CH::WaveDataSource, ch);
+  FillComboBoxValueFromMemory(cbbWaveRes[ID][row], PHA::CH::WaveResolution, ch);
+  FillComboBoxValueFromMemory(cbbWaveSave[ID][row], PHA::CH::WaveSaving, ch);
+  FillComboBoxValueFromMemory(cbbEvtTrigger[ID][row], PHA::CH::EventTriggerSource, ch);
+  FillComboBoxValueFromMemory(cbbWaveTrigger[ID][row], PHA::CH::WaveTriggerSource, ch);
+  FillComboBoxValueFromMemory(cbbCoinMask[ID][row], PHA::CH::CoincidenceMask, ch);
+  FillComboBoxValueFromMemory(cbbAntiCoinMask[ID][row], PHA::CH::AntiCoincidenceMask, ch);
+  FillSpinBoxValueFromMemory(spbCoinLength[ID][row], PHA::CH::CoincidenceLength, ch);
+  FillComboBoxValueFromMemory(cbbChVetoSrc[ID][row], PHA::CH::ChannelVetoSource, ch);
+  FillSpinBoxValueFromMemory(spbADCVetoWidth[ID][row], PHA::CH::ADCVetoWidth, ch);
+  FillSpinBoxValueFromMemory(spbSelfTriggerWidth[ID][row], PHA::CH::SelfTriggerWidth, ch);
+  FillComboBoxValueFromMemory(cbbEventSelector[ID][row], PHA::CH::EventSelector, ch);
+  FillComboBoxValueFromMemory(cbbWaveSelector[ID][row], PHA::CH::WaveSelector, ch);
+  FillSpinBoxValueFromMemory(spbEnergySkimLow[ID][row], PHA::CH::EnergySkimLowDiscriminator, ch);
+  FillSpinBoxValueFromMemory(spbEnergySkimHigh[ID][row], PHA::CH::EnergySkimHighDiscriminator, ch);
+  FillComboBoxValueFromMemory(cbbAnaProbe0[ID][row], PHA::CH::WaveAnalogProbe0, ch);
+  FillComboBoxValueFromMemory(cbbAnaProbe1[ID][row], PHA::CH::WaveAnalogProbe1, ch);
+  FillComboBoxValueFromMemory(cbbDigProbe0[ID][row], PHA::CH::WaveDigitalProbe0, ch);
+  FillComboBoxValueFromMemory(cbbDigProbe1[ID][row], PHA::CH::WaveDigitalProbe1, ch);
+  FillComboBoxValueFromMemory(cbbDigProbe2[ID][row], PHA::CH::WaveDigitalProbe2, ch);
+  FillComboBoxValueFromMemory(cbbDigProbe3[ID][row], PHA::CH::WaveDigitalProbe3, ch);
+}
+
+void DigiSettingsPanel::FillPHAChannelWidgets(int row, int ch){
+  FillSpinBoxValueFromMemory(spbInputRiseTime[ID][row], PHA::CH::TimeFilterRiseTime, ch);
+  FillSpinBoxValueFromMemory(spbTriggerGuard[ID][row], PHA::CH::TimeFilterRetriggerGuard, ch);
+  FillComboBoxValueFromMemory(cbbLowFilter[ID][row], PHA::CH::EnergyFilterLowFreqFilter, ch);
+  FillSpinBoxValueFromMemory(spbTrapRiseTime[ID][row], PHA::CH::EnergyFilterRiseTime, ch);
+  FillSpinBoxValueFromMemory(spbTrapFlatTop[ID][row], PHA::CH::EnergyFilterFlatTop, ch);
+  FillSpinBoxValueFromMemory(spbTrapPoleZero[ID][row], PHA::CH::EnergyFilterPoleZero, ch);
+  FillSpinBoxValueFromMemory(spbPeaking[ID][row], PHA::CH::EnergyFilterPeakingPosition, ch);
+  FillSpinBoxValueFromMemory(spbBaselineGuard[ID][row], PHA::CH::EnergyFilterBaselineGuard, ch);
+  FillSpinBoxValueFromMemory(spbPileupGuard[ID][row], PHA::CH::EnergyFilterPileUpGuard, ch);
+  FillComboBoxValueFromMemory(cbbBaselineAvg[ID][row], PHA::CH::EnergyFilterBaselineAvg, ch);
+  FillSpinBoxValueFromMemory(spbFineGain[ID][row], PHA::CH::EnergyFilterFineGain, ch);
+  FillComboBoxValueFromMemory(cbbPeakingAvg[ID][row], PHA::CH::EnergyFilterPeakingAvg, ch);
+}
+
+void DigiSettingsPanel::FillPSDChannelWidgets(int row, int ch){
+  FillComboBoxValueFromMemory(cbbADCInputBaselineAvg[ID][row], PSD::CH::ADCInputBaselineAvg, ch);
+  FillSpinBoxValueFromMemory(spbAbsBaseline[ID][row], PSD::CH::AbsoluteBaseline, ch);
+  FillSpinBoxValueFromMemory(spbADCInputBaselineGuard[ID][row], PSD::CH::ADCInputBaselineGuard, ch);
+  FillComboBoxValueFromMemory(cbbTriggerFilter[ID][row], PSD::CH::TriggerFilterSelection, ch);
+  FillComboBoxValueFromMemory(cbbTriggerHysteresis[ID][row], PSD::CH::TriggerHysteresis, ch);
+  FillSpinBoxValueFromMemory(spbCFDDelay[ID][row], PSD::CH::CFDDelay, ch);
+  FillSpinBoxValueFromMemory(spbCFDFraction[ID][row], PSD::CH::CFDFraction, ch);
+  FillComboBoxValueFromMemory(cbbSmoothingFactor[ID][row], PSD::CH::SmoothingFactor, ch);
+  FillComboBoxValueFromMemory(cbbChargeSmooting[ID][row], PSD::CH::ChargeSmoothing, ch);
+  FillComboBoxValueFromMemory(cbbTimeFilterSmoothing[ID][row], PSD::CH::TimeFilterSmoothing, ch);
+  FillSpinBoxValueFromMemory(spbTimeFilterReTriggerGuard[ID][row], PSD::CH::TimeFilterRetriggerGuard, ch);
+  FillSpinBoxValueFromMemory(spbPileupGap[ID][row], PSD::CH::PileupGap, ch);
+  FillSpinBoxValueFromMemory(spbGateLong[ID][row], PSD::CH::GateLongLength, ch);
+  FillSpinBoxValueFromMemory(spbGateShort[ID][row], PSD::CH::GateShortLength, ch);
+  FillSpinBoxValueFromMemory(spbGateOffset[ID][row], PSD::CH::GateOffset, ch);
+  FillSpinBoxValueFromMemory(spbLongChargeIntergratorPedestal[ID][row], PSD::CH::LongChargeIntegratorPedestal, ch);
+  FillSpinBoxValueFromMemory(spbShortChargeIntergratorPedestal[ID][row], PSD::CH::ShortChargeIntegratorPedestal, ch);
+  FillComboBoxValueFromMemory(cbbEnergyGain[ID][row], PSD::CH::EnergyGain, ch);
+  FillSpinBoxValueFromMemory(spbNeutronThreshold[ID][row], PSD::CH::NeutronThreshold, ch);
+  FillComboBoxValueFromMemory(cbbEventNeutronReject[ID][row], PSD::CH::EventNeutronReject, ch);
+  FillComboBoxValueFromMemory(cbbWaveNeutronReject[ID][row], PSD::CH::WaveNeutronReject, ch);
+}
+
+
+const Reg & DigiSettingsPanel::IQBoardPara() const {
+  const bool isPSD = digiManager->GetFPGAType(cbIQDigi->currentIndex()) == DPPType::PSD;
+  const std::vector<Reg> & table = isPSD ? PSD::DIG::AllSettings : PHA::DIG::AllSettings;
+  return table[cbBdSettings->currentIndex()];
+}
+
+const Reg & DigiSettingsPanel::IQChannelPara() const {
+  const bool isPSD = digiManager->GetFPGAType(cbIQDigi->currentIndex()) == DPPType::PSD;
+  const std::vector<Reg> & table = isPSD ? PSD::CH::AllSettings : PHA::CH::AllSettings;
+  return table[cbChSettings->currentIndex()];
+}
+
 void DigiSettingsPanel::ReadBoardSetting(int cbIndex){
 
   if( enableSignalSlot == false ) return;
@@ -3140,16 +2982,14 @@ void DigiSettingsPanel::ReadBoardSetting(int cbIndex){
 
   // PHA and PSD has same board setting, but for furture extension
   int ID = cbIQDigi->currentIndex();
-  std::vector<Reg> bdSettings ;
-
-  if( digiManager->GetFPGAType(ID) == DPPType::PHA ) {
-    bdSettings = PHA::DIG::AllSettings;
-  }else if( digiManager->GetFPGAType(ID) == DPPType::PSD ) {
-    bdSettings = PSD::DIG::AllSettings;
-  }else{
-    enableSignalSlot = true;
+  const std::string fpga = digiManager->GetFPGAType(ID);
+  if( fpga != DPPType::PHA && fpga != DPPType::PSD ){
+    enableSignalSlot = true;      // an unknown board: the row stays as it was, do not show a wrong one
     return;
   }
+  /// Reference into the global table, not a copy of it (this ran per click). Same rule as
+  /// IQBoardPara(), from which this differs only in taking cbIndex from the signal.
+  const std::vector<Reg> & bdSettings = fpga == DPPType::PSD ? PSD::DIG::AllSettings : PHA::DIG::AllSettings;
 
   QString type;
   switch (bdSettings[cbIndex].ReadWrite()) {
@@ -3257,16 +3097,12 @@ void DigiSettingsPanel::ReadChannelSetting(int cbIndex){
   enableSignalSlot = false;
 
   int ID = cbIQDigi->currentIndex();
-  std::vector<Reg> chSettings ;
-
-  if( digiManager->GetFPGAType(ID) == DPPType::PHA ) {
-    chSettings = PHA::CH::AllSettings;
-  }else if( digiManager->GetFPGAType(ID) == DPPType::PSD ) {
-    chSettings = PSD::CH::AllSettings;
-  }else{
-    enableSignalSlot = true;
+  const std::string fpga = digiManager->GetFPGAType(ID);
+  if( fpga != DPPType::PHA && fpga != DPPType::PSD ){
+    enableSignalSlot = true;      // see ReadBoardSetting
     return;
   }
+  const std::vector<Reg> & chSettings = fpga == DPPType::PSD ? PSD::CH::AllSettings : PHA::CH::AllSettings;
   
   QString type;
   switch (chSettings[cbIndex].ReadWrite()) {

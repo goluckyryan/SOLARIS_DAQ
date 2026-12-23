@@ -41,6 +41,18 @@ class RSpinBox : public QDoubleSpinBox{
       setToolTipDuration(-1);
     }
 
+    /// Decimals from a parameter's step string: "0.001" -> 3, "0.5" -> 1, "8" -> 0. Call before
+    /// setting the range, which QDoubleSpinBox rounds to the current decimals. master:b74c72b.
+    void SetDecimalsFromStep(const std::string & step){
+      int d = 0;
+      const size_t dot = step.find('.');
+      if( dot != std::string::npos ){
+        d = (int) (step.size() - dot - 1);
+        while( d > 0 && step[dot + d] == '0' ) d--;
+      }
+      setDecimals(d);
+    }
+
     /// The value as the board should receive it: a decimal box keeps its fraction (1.234 stays
     /// 1.234, never 1), an integer box is rounded. master:6b5b8d4 (P33), same name and body as
     /// master so the merge is a no-op. The old call-site cast was to_string((int)spb->value()),

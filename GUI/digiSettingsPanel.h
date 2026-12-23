@@ -92,6 +92,13 @@ private:
 
   bool enableSignalSlot;
 
+  /// A failed write leaves the board unchanged, so the widget must not keep showing what was typed:
+  /// refill every widget from the cache (which holds what the board reported), then mark this one
+  /// red (the change log has already said why). w may be null for a widget whose state IS its
+  /// background colour -- the ITL connect buttons, the trigger map -- where the refill alone is the
+  /// revert. master:7141f50.
+  void ReportWriteFail(QWidget * w);
+
   //---------------- Inquiry and copy
   QTabWidget * ICTab; // inquiry and copy
 
@@ -312,19 +319,39 @@ private:
   void SetStartSource();
   void SetGlobalTriggerSource();
 
-  void SetupShortComboBox(RComboBox * &cbb, Reg para);
-
-  void SetupComboBox(RComboBox * &cbb, const Reg para, int ch_index, bool isMaster, QString labelTxt, QGridLayout * layout, int row, int col, int srow = 1, int scol = 1);
-  void SetupSpinBox(RSpinBox * &spb, const Reg para, int ch_index, bool isMaster,  QString labelTxt, QGridLayout * layout, int row, int col, int srow = 1, int scol = 1);
+  /// Label at (row, col) spanning labelSpan columns, the widget right after it, spanning srow x scol.
+  /// An empty labelTxt makes no label; the widget then goes at (row, col).
+  void SetupComboBox(RComboBox * &cbb, const Reg & para, int ch_index, bool isMaster, QString labelTxt, QGridLayout * layout, int row, int col, int srow = 1, int scol = 1, int labelSpan = 1);
+  /// As SetupComboBox. Integer values are clamped and snapped to the parameter's step by
+  /// Digitizer2Gen::WriteValue; snapToStep snaps a decimal box (which the base does not) on Enter.
+  void SetupSpinBox(RSpinBox * &spb, const Reg & para, int ch_index, bool isMaster,  QString labelTxt, QGridLayout * layout, int row, int col, int srow = 1, int scol = 1, int labelSpan = 1, bool snapToStep = false);
 
   void SyncComboBox(RComboBox *(&cbb)[][MaxNumberOfChannel+1], int ch);
   void SyncSpinBox(RSpinBox *(&spb)[][MaxNumberOfChannel+1], int ch);
 
-  void SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel+1], const Reg para, QString text, QTabWidget * tabWidget, int iDigi, int nChannel, int nCol = 4);
-  void SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1], const Reg para, QString text, QTabWidget * tabWidget, int iDigi, int nChannel);
+  void SetupComboBoxTab(RComboBox *(&cbb)[][MaxNumberOfChannel+1], const Reg & para, QString text, QTabWidget * tabWidget, int iDigi, int nChannel, int nCol = 4);
+  void SetupSpinBoxTab(RSpinBox *(&spb)[][MaxNumberOfChannel+1], const Reg & para, QString text, QTabWidget * tabWidget, int iDigi, int nChannel);
 
-  void FillComboBoxValueFromMemory(RComboBox * &cbb, const Reg para, int ch_index = -1);
-  void FillSpinBoxValueFromMemory(RSpinBox * &spb, const Reg para, int ch_index = -1 );
+  /// Which parameter the Inquiry/Copy row is editing. The two combo boxes hold the NAMES of the
+  /// selected board's own table, so the index means something only against that table: a PSD board
+  /// at index 12 is PSD::DIG::AllSettings[12], and the PHA table's [12] is a different parameter
+  /// with a different type and range. Before these helpers the write handlers indexed the PHA table
+  /// unconditionally, so a PSD board was written through the wrong row of the board while the
+  /// display next to it came from the right one. master:ab52d29.
+  ///
+  /// Reference, not value: the tables are static globals, and Reg carries three answer pairs.
+  const Reg & IQBoardPara() const;
+  const Reg & IQChannelPara() const;
+
+  /// One channel's widgets, filled from the cache. (row, ch): the widget ROW and the channel whose
+  /// value it shows, which differ on the "all channels" row. See the definitions: these three
+  /// replace the copies the refresh and the two channel pickers each kept of the same list.
+  void FillCommonChannelWidgets(int row, int ch);
+  void FillPHAChannelWidgets(int row, int ch);
+  void FillPSDChannelWidgets(int row, int ch);
+
+  void FillComboBoxValueFromMemory(RComboBox * &cbb, const Reg & para, int ch_index = -1);
+  void FillSpinBoxValueFromMemory(RSpinBox * &spb, const Reg & para, int ch_index = -1 );
 
   void SetupPHAChannels(unsigned short digiID);
   void SetupPSDChannels(unsigned short digiID);
